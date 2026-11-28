@@ -443,6 +443,82 @@ export function isQuotaReached(usageStore, config, apiKey, model, nowMs = Date.n
 }
 
 /**
+ * Summarizes configured model/group quotas aggregated across all keys in a profile.
+ * @param {object} params
+ * @param {string[]} params.keys
+ * @param {object} params.usageStore
+ * @param {object} params.config
+ * @param {number} [params.nowMs=Date.now()]
+ * @returns {Array<{ bucket: string, members: string[], totalUsed: number, totalQuota: number, hasUnlimited: boolean }>}
+ */
+export function summarizeConfiguredModelsQuota({ keys = [], usageStore, config, nowMs = Date.now() }) {
+    if (!config) return [];
+
+    const bucketMembers = new Map();
+    const ensureBucket = (bucket) => {
+        if (!bucket || bucket === 'default') return;
+        if (!bucketMembers.has(bucket)) {
+            bucketMembers.set(bucket, new Set());
+        }
+    };
+
+    for (const modelName of Object.keys(config.models || {})) {
+        const bucket = resolveUsageModelKey(config, modelName);
+        ensureBucket(bucket);
+        if (bucket !== modelName) {
+            bucketMembers.get(bucket).add(modelName);
+        }
+    }
+
+    for (const [alias, target] of Object.entries(config.merge_models || {})) {
+        ensureBucket(target);
+        if (alias !== target) {
+            bucketMembers.get(target).add(alias);
+        }
+    }
+
+    for (const keyCfg of Object.values(config.keys || {})) {
+        if (!keyCfg || typeof keyCfg !== 'object') continue;
+        for (const modelName of Object.keys(keyCfg)) {
+            if (modelName === 'default') continue;
+            const bucket = resolveUsageModelKey(config, modelName);
+            ensureBucket(bucket);
+            if (bucket !== modelName) {
+                bucketMembers.get(bucket).add(modelName);
+            }
+        }
+    }
+
+    const results = [];
+    for (const [bucket, membersSet] of bucketMembers.entries()) {
+        let totalUsed = 0;
+        let totalQuota = 0;
+        let hasUnlimited = false;
+
+        for (const apiKey of keys) {
+            if (!apiKey) continue;
+            totalUsed += getUsageCount(usageStore, apiKey, bucket, nowMs, config);
+            const q = getEffectiveQuota(config, apiKey, bucket);
+            if (q <= 0) {
+                hasUnlimited = true;
+            } else {
+                totalQuota += q;
+            }
+        }
+
+        results.push({
+            bucket,
+            members: Array.from(membersSet),
+            totalUsed,
+            totalQuota,
+            hasUnlimited,
+        });
+    }
+
+    return results;
+}
+
+/**
  * Selects the next usable API key, skipping quota-exhausted keys and excluded keys.
  * @param {object} params
  * @param {string[]} params.keys

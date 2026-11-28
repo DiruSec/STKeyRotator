@@ -9,11 +9,13 @@ import {
     parseQuotaConfig,
     parseStatusCodesInput,
     resolveUsageModelKey,
+    summarizeConfiguredModelsQuota,
     syncUsageCycle,
 } from './core.js';
 
 const PANEL_ID = 'st-key-rotator-drawer';
 const revealedKeys = new Set();
+let quotaSummaryOpen = false;
 
 function formatResetTime(ts) {
     const d = new Date(ts);
@@ -37,6 +39,7 @@ export function renderPanel(deps) {
         applySecretKey,
         syncCurrentProfileActiveKey,
         resetSharedUsage,
+        getStorageMode,
         saveSettings,
     } = deps;
 
@@ -96,7 +99,10 @@ export function renderPanel(deps) {
     headerSec.appendChild(metaRow);
 
     const strategyRow = document.createElement('div');
-    strategyRow.className = 'st-kr-row';
+    strategyRow.className = 'st-kr-row-between';
+
+    const stratLeft = document.createElement('div');
+    stratLeft.className = 'st-kr-row';
     const stratLabel = document.createElement('span');
     stratLabel.textContent = '轮转策略:';
     const stratSelect = document.createElement('select');
@@ -111,8 +117,26 @@ export function renderPanel(deps) {
         profile.rotationMode = stratSelect.value;
         saveSettings();
     });
-    strategyRow.appendChild(stratLabel);
-    strategyRow.appendChild(stratSelect);
+    stratLeft.appendChild(stratLabel);
+    stratLeft.appendChild(stratSelect);
+    strategyRow.appendChild(stratLeft);
+
+    const storageMode = typeof getStorageMode === 'function' ? getStorageMode() : 'checking';
+    const storageBadge = document.createElement('span');
+    if (storageMode === 'server') {
+        storageBadge.className = 'st-kr-badge server';
+        storageBadge.textContent = '存储: 服务端插件 (跨设备/全用户)';
+        storageBadge.title = '已连接 /api/plugins/st-key-rotator，所有用户和设备共享实时用量';
+    } else if (storageMode === 'local') {
+        storageBadge.className = 'st-kr-badge local';
+        storageBadge.textContent = '存储: 本地 Fallback (同浏览器)';
+        storageBadge.title = '未检测到服务端插件，当前通过浏览器 localStorage 在同浏览器内跨用户共享';
+    } else {
+        storageBadge.className = 'st-kr-badge';
+        storageBadge.textContent = '存储: 检测中...';
+    }
+    strategyRow.appendChild(storageBadge);
+
     headerSec.appendChild(strategyRow);
 
     panel.appendChild(headerSec);
@@ -408,6 +432,61 @@ export function renderPanel(deps) {
     quotaBtnRow.appendChild(resetUsageBtn);
     quotaSec.appendChild(quotaBtnRow);
     quotaSec.appendChild(quotaStatus);
+
+    // Collapsible aggregated model quota summary across all keys
+    const summaryItems = summarizeConfiguredModelsQuota({
+        keys: profile.keys,
+        usageStore: root.usage,
+        config,
+    });
+    const detailsEl = document.createElement('details');
+    detailsEl.className = 'st-kr-details';
+    detailsEl.open = quotaSummaryOpen;
+    detailsEl.addEventListener('toggle', () => {
+        quotaSummaryOpen = detailsEl.open;
+    });
+
+    const summaryEl = document.createElement('summary');
+    summaryEl.textContent = `已配置模型合并总额度 (${summaryItems.length} 项，汇总 ${profile.keys.length} 个 Key)`;
+    detailsEl.appendChild(summaryEl);
+
+    const summaryList = document.createElement('div');
+    summaryList.className = 'st-kr-summary-list';
+
+    if (summaryItems.length === 0) {
+        const emptySummary = document.createElement('div');
+        emptySummary.className = 'st-kr-hint';
+        emptySummary.textContent = '暂未在配置中定义 models / merge_models。';
+        summaryList.appendChild(emptySummary);
+    } else {
+        for (const item of summaryItems) {
+            const exhausted = !item.hasUnlimited && item.totalQuota > 0 && item.totalUsed >= item.totalQuota;
+            const row = document.createElement('div');
+            row.className = 'st-kr-summary-item';
+            if (exhausted) row.classList.add('is-exhausted');
+
+            const nameSpan = document.createElement('span');
+            nameSpan.textContent = item.members.length > 0
+                ? `${item.bucket} (${item.members.join(', ')})`
+                : item.bucket;
+            row.appendChild(nameSpan);
+
+            const countSpan = document.createElement('span');
+            countSpan.className = `st-kr-badge ${exhausted ? 'exhausted' : ''}`;
+            if (item.hasUnlimited) {
+                countSpan.textContent = `${item.totalUsed} / ∞`;
+            } else {
+                const remain = Math.max(0, item.totalQuota - item.totalUsed);
+                countSpan.textContent = `${item.totalUsed} / ${item.totalQuota} (剩 ${remain})`;
+            }
+            row.appendChild(countSpan);
+
+            summaryList.appendChild(row);
+        }
+    }
+
+    detailsEl.appendChild(summaryList);
+    quotaSec.appendChild(detailsEl);
 
     panel.appendChild(quotaSec);
     contentEl.appendChild(panel);

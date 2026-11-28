@@ -11,6 +11,7 @@ import {
     selectNextKey,
     ensureProfileSettings,
     executeWithKeyRotation,
+    summarizeConfiguredModelsQuota,
 } from './client/core.js';
 
 test('Quota cycle resets daily at 16:00 GMT+8 (08:00 UTC)', () => {
@@ -344,6 +345,54 @@ models:
     // Must skip k1 (exhausted by User A) and use k2!
     assert.deepEqual(calls, ['k2']);
     assert.equal(sharedServerStore.counts.k2['gemini-2.5-flash'], 1);
+});
+
+test('summarizeConfiguredModelsQuota aggregates usage and quota across all keys', () => {
+    const nowMs = Date.UTC(2026, 10, 29, 9, 0, 0);
+    const config = parseQuotaConfig(`
+models:
+  flash_pool: 20
+  gemini-2.5-flash: 10
+merge_models:
+  flash_pool:
+    - gemini-3.8-flash
+    - gemini-3.6-flash
+keys:
+  k1:
+    gemini-2.5-flash: 30
+`).config;
+
+    const usageStore = {
+        cycleKey: '2026-11-29',
+        counts: {
+            k1: { flash_pool: 5, 'gemini-2.5-flash': 12 },
+            k2: { flash_pool: 3, 'gemini-2.5-flash': 4 },
+        },
+    };
+
+    const summary = summarizeConfiguredModelsQuota({
+        keys: ['k1', 'k2'],
+        usageStore,
+        config,
+        nowMs,
+    });
+
+    assert.deepEqual(summary, [
+        {
+            bucket: 'flash_pool',
+            members: ['gemini-3.8-flash', 'gemini-3.6-flash'],
+            totalUsed: 8,
+            totalQuota: 40,
+            hasUnlimited: false,
+        },
+        {
+            bucket: 'gemini-2.5-flash',
+            members: [],
+            totalUsed: 16,
+            totalQuota: 40,
+            hasUnlimited: false,
+        },
+    ]);
 });
 
 test('preserved upstream status drives rotation through a rewritten HTTP 200', async () => {

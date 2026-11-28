@@ -139,3 +139,44 @@
     color: #f08088;
     font-size: 0.86em;
 }
+
+.st-kr-badge.server {
+    background: rgba(108, 207, 112, 0.22);
+    color: #9be79e;
+}
+
+.st-kr-badge.local {
+    background: rgba(229, 192, 123, 0.22);
+    color: #e5c07b;
+}
+
+.st-kr-details summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 0.92em;
+    user-select: none;
+}
+
+.st-kr-summary-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 6px;
+}
+
+.st-kr-summary-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    background: rgba(255, 255, 255, 0.03);
+    font-size: 0.88em;
+}
+
+.st-kr-summary-item.is-exhausted {
+    border-color: #e06c75;
+    background: rgba(224, 108, 117, 0.08);
+}

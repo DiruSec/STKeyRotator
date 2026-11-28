@@ -224,6 +224,12 @@ function writeLocalSharedUsage(store) {
     }
 }
 
+export function getStorageMode() {
+    if (pluginAvailable === true) return 'server';
+    if (pluginAvailable === false) return 'local';
+    return 'checking';
+}
+
 export async function reloadSharedUsage(nowMs = Date.now()) {
     const root = getRootSettings();
     const ctx = getContextSafe();
@@ -400,6 +406,7 @@ function installFetchInterceptor() {
                 applySecretKey,
                 syncCurrentProfileActiveKey,
                 resetSharedUsage,
+                getStorageMode,
                 saveSettings,
             });
         };
@@ -460,6 +467,7 @@ function bindEvents() {
             applySecretKey,
             syncCurrentProfileActiveKey,
             resetSharedUsage,
+            getStorageMode,
             saveSettings,
         });
     };
@@ -488,6 +496,7 @@ jQuery(async () => {
         applySecretKey,
         syncCurrentProfileActiveKey,
         resetSharedUsage,
+        getStorageMode,
         saveSettings,
     };
     installFetchInterceptor();
