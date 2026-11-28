@@ -253,7 +253,23 @@ export function parseQuotaConfig(rawText) {
         default_quota: normalizeQuotaNumber(parsed.default_quota ?? parsed.defaultQuota ?? 0),
         models: {},
         keys: {},
+        merge_models: {},
     };
+
+    const mergeRaw = parsed.merge_models ?? parsed.mergeModels ?? parsed.model_groups;
+    if (mergeRaw && typeof mergeRaw === 'object' && !Array.isArray(mergeRaw)) {
+        for (const [groupOrAlias, target] of Object.entries(mergeRaw)) {
+            if (Array.isArray(target)) {
+                for (const m of target) {
+                    if (m !== null && m !== undefined && String(m).trim()) {
+                        normalized.merge_models[String(m).trim()] = String(groupOrAlias).trim();
+                    }
+                }
+            } else if (typeof target === 'string' && target.trim()) {
+                normalized.merge_models[String(groupOrAlias).trim()] = target.trim();
+            }
+        }
+    }
 
     if (parsed.models && typeof parsed.models === 'object') {
         for (const [modelName, val] of Object.entries(parsed.models)) {
@@ -303,11 +319,25 @@ function normalizeQuotaNumber(val) {
 }
 
 /**
+ * Resolves the canonical usage bucket key for a model, applying `merge_models` if configured.
+ * @param {object|null|undefined} config
+ * @param {string} model
+ * @returns {string}
+ */
+export function resolveUsageModelKey(config, model) {
+    const raw = model || '__default_model__';
+    if (config?.merge_models && typeof config.merge_models[raw] === 'string' && config.merge_models[raw]) {
+        return config.merge_models[raw];
+    }
+    return raw;
+}
+
+/**
  * Resolves the effective daily quota for a given (apiKey, model).
  * Priority:
- *  1. config.keys[apiKey][model]
+ *  1. config.keys[apiKey][model] / config.keys[apiKey][mergedGroup]
  *  2. config.keys[apiKey].default
- *  3. config.models[model]
+ *  3. config.models[model] / config.models[mergedGroup]
  *  4. config.default_quota
  * Returns 0 if unlimited.
  * @param {object} config
@@ -317,10 +347,14 @@ function normalizeQuotaNumber(val) {
  */
 export function getEffectiveQuota(config, apiKey, model) {
     if (!config) return 0;
+    const mergedKey = resolveUsageModelKey(config, model);
     const keyCfg = config.keys?.[apiKey];
     if (keyCfg && typeof keyCfg === 'object') {
         if (model && typeof keyCfg[model] === 'number') {
             return keyCfg[model];
+        }
+        if (mergedKey && mergedKey !== model && typeof keyCfg[mergedKey] === 'number') {
+            return keyCfg[mergedKey];
         }
         if (typeof keyCfg.default === 'number') {
             return keyCfg.default;
@@ -328,6 +362,9 @@ export function getEffectiveQuota(config, apiKey, model) {
     }
     if (model && typeof config.models?.[model] === 'number') {
         return config.models[model];
+    }
+    if (mergedKey && mergedKey !== model && typeof config.models?.[mergedKey] === 'number') {
+        return config.models[mergedKey];
     }
     return typeof config.default_quota === 'number' ? config.default_quota : 0;
 }
@@ -360,11 +397,12 @@ export function syncUsageCycle(usageStore, nowMs = Date.now()) {
  * @param {string} apiKey
  * @param {string} model
  * @param {number} [nowMs=Date.now()]
+ * @param {object|null} [config=null]
  * @returns {number}
  */
-export function getUsageCount(usageStore, apiKey, model, nowMs = Date.now()) {
+export function getUsageCount(usageStore, apiKey, model, nowMs = Date.now(), config = null) {
     const synced = syncUsageCycle(usageStore, nowMs);
-    const modelKey = model || '__default_model__';
+    const modelKey = resolveUsageModelKey(config, model);
     return synced.counts?.[apiKey]?.[modelKey] || 0;
 }
 
@@ -375,11 +413,12 @@ export function getUsageCount(usageStore, apiKey, model, nowMs = Date.now()) {
  * @param {string} apiKey
  * @param {string} model
  * @param {number} [nowMs=Date.now()]
+ * @param {object|null} [config=null]
  * @returns {number} New count
  */
-export function recordSuccessUsage(usageStore, apiKey, model, nowMs = Date.now()) {
+export function recordSuccessUsage(usageStore, apiKey, model, nowMs = Date.now(), config = null) {
     const synced = syncUsageCycle(usageStore, nowMs);
-    const modelKey = model || '__default_model__';
+    const modelKey = resolveUsageModelKey(config, model);
     if (!synced.counts[apiKey]) {
         synced.counts[apiKey] = {};
     }
@@ -400,7 +439,7 @@ export function recordSuccessUsage(usageStore, apiKey, model, nowMs = Date.now()
 export function isQuotaReached(usageStore, config, apiKey, model, nowMs = Date.now()) {
     const quota = getEffectiveQuota(config, apiKey, model);
     if (quota <= 0) return false;
-    return getUsageCount(usageStore, apiKey, model, nowMs) >= quota;
+    return getUsageCount(usageStore, apiKey, model, nowMs, config) >= quota;
 }
 
 /**
@@ -698,7 +737,7 @@ export async function executeWithKeyRotation({
         lastResponse = response;
 
         if (response.status >= 200 && response.status < 300) {
-            recordSuccessUsage(usageStore, currentKey, model, now());
+            recordSuccessUsage(usageStore, currentKey, model, now(), config);
             if (typeof save === 'function') {
                 save();
             }

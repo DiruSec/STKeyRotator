@@ -233,3 +233,63 @@ test('5xx errors do NOT rotate API keys (same-key retry only), while 4xx rotates
         { type: 'rotate', statusCode: 429, attempt: 2, maxRetries: 3, keyRetryIndex: 1, keyMax: 1, nextKey: 'k2' },
     ]);
 });
+
+test('merge_models merges usage counts and shared quota across specified models', async () => {
+    const root = {};
+    const profile = ensureProfileSettings(root, 'prof-merge');
+    profile.keys = ['k1', 'k2'];
+    profile.currentKeyIndex = 0;
+    profile.rotationMode = 'on-error-or-quota';
+    profile.parsedQuotaConfig = parseQuotaConfig(`
+models:
+  flash_pool: 2
+  gemini-2.5-flash: 3
+merge_models:
+  flash_pool:
+    - gemini-3.8-flash
+    - gemini-3.6-flash
+  gemini-2.5-flash-preview: gemini-2.5-flash
+`).config;
+
+    const nowMs = Date.UTC(2026, 10, 29, 9, 0, 0);
+    let activeSecret = '';
+    const calls = [];
+    const mockFetch = async () => {
+        calls.push(activeSecret);
+        return new Response('ok', { status: 200 });
+    };
+
+    const sendWithModel = (model) => executeWithKeyRotation({
+        originalFetch: mockFetch,
+        input: '/api/backends/chat-completions/generate',
+        init: { method: 'POST', body: '{}' },
+        getProfileContext: () => ({
+            enabled: true,
+            profile,
+            usageStore: root.usage,
+            secretKey: 'api_key_makersuite',
+            model,
+            save: () => {},
+        }),
+        applySecretKey: async (_sk, key) => { activeSecret = key; },
+        now: () => nowMs,
+    });
+
+    // 1st call: gemini-3.8-flash on k1 -> flash_pool usage = 1/2
+    await sendWithModel('gemini-3.8-flash');
+    // 2nd call: gemini-3.6-flash on k1 -> shares flash_pool usage = 2/2 (now exhausted for k1!)
+    await sendWithModel('gemini-3.6-flash');
+    assert.equal(getUsageCount(root.usage, 'k1', 'gemini-3.8-flash', nowMs, profile.parsedQuotaConfig), 2);
+    assert.equal(getUsageCount(root.usage, 'k1', 'gemini-3.6-flash', nowMs, profile.parsedQuotaConfig), 2);
+    assert.equal(isQuotaReached(root.usage, profile.parsedQuotaConfig, 'k1', 'gemini-3.8-flash', nowMs), true);
+
+    // 3rd call: gemini-3.8-flash must auto-rotate to k2 because flash_pool on k1 is full
+    await sendWithModel('gemini-3.8-flash');
+    assert.deepEqual(calls, ['k1', 'k1', 'k2']);
+
+    // Direct alias mapping: gemini-2.5-flash-preview merges into gemini-2.5-flash (quota 3)
+    recordSuccessUsage(root.usage, 'k1', 'gemini-2.5-flash-preview', nowMs, profile.parsedQuotaConfig);
+    recordSuccessUsage(root.usage, 'k1', 'gemini-2.5-flash', nowMs, profile.parsedQuotaConfig);
+    assert.equal(getUsageCount(root.usage, 'k1', 'gemini-2.5-flash', nowMs, profile.parsedQuotaConfig), 2);
+    assert.equal(getEffectiveQuota(profile.parsedQuotaConfig, 'k1', 'gemini-2.5-flash-preview'), 3);
+});

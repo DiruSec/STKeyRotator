@@ -8,6 +8,7 @@ import {
     maskApiKey,
     parseQuotaConfig,
     parseStatusCodesInput,
+    resolveUsageModelKey,
     syncUsageCycle,
 } from './core.js';
 
@@ -86,9 +87,11 @@ export function renderPanel(deps) {
     topRow.appendChild(enableLabel);
     headerSec.appendChild(topRow);
 
+    const mergedGroup = model ? resolveUsageModelKey(config, model) : '';
+    const mergeLabel = mergedGroup && mergedGroup !== model ? ` (合并组: ${mergedGroup})` : '';
     const metaRow = document.createElement('div');
     metaRow.className = 'st-kr-row-between st-kr-hint';
-    metaRow.textContent = `当前源: ${source || '未知'} | 模型: ${model || '未选择'} | 周期: ${root.usage.cycleKey} (下次重置: ${nextReset})`;
+    metaRow.textContent = `当前源: ${source || '未知'} | 模型: ${model || '未选择'}${mergeLabel} | 周期: ${root.usage.cycleKey} (下次重置: ${nextReset})`;
     headerSec.appendChild(metaRow);
 
     const strategyRow = document.createElement('div');
@@ -179,7 +182,7 @@ export function renderPanel(deps) {
     } else {
         profile.keys.forEach((apiKey, idx) => {
             const isActive = idx === profile.currentKeyIndex;
-            const used = getUsageCount(root.usage, apiKey, model);
+            const used = getUsageCount(root.usage, apiKey, model, undefined, config);
             const quota = getEffectiveQuota(config, apiKey, model);
             const exhausted = isQuotaReached(root.usage, config, apiKey, model);
 
