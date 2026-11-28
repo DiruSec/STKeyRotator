@@ -206,6 +206,7 @@ test('5xx errors do NOT rotate API keys (same-key retry only), while 4xx rotates
         return new Response('ok', { status: 200 });
     };
 
+    const notifications = [];
     const res = await executeWithKeyRotation({
         originalFetch: mockFetch,
         input: '/api/backends/chat-completions/generate',
@@ -219,6 +220,7 @@ test('5xx errors do NOT rotate API keys (same-key retry only), while 4xx rotates
             save: () => {},
         }),
         applySecretKey: async (_sk, key) => { activeSecret = key; },
+        onRetryNotification: (info) => notifications.push(info),
         now: () => nowMs,
     });
 
@@ -226,4 +228,8 @@ test('5xx errors do NOT rotate API keys (same-key retry only), while 4xx rotates
     assert.deepEqual(calls, ['k1', 'k1', 'k2']);
     assert.equal(getUsageCount(root.usage, 'k1', 'gemini-2.5-flash', nowMs), 0);
     assert.equal(getUsageCount(root.usage, 'k2', 'gemini-2.5-flash', nowMs), 1);
+    assert.deepEqual(notifications, [
+        { type: 'same-key', statusCode: 503, attempt: 1, maxRetries: 3 },
+        { type: 'rotate', statusCode: 429, attempt: 2, maxRetries: 3, keyRetryIndex: 1, keyMax: 1, nextKey: 'k2' },
+    ]);
 });

@@ -12,6 +12,30 @@ import { mountExtensionUI, renderPanel } from './ui.js';
 const MODULE_NAME = 'st_key_rotator';
 let fetchPatched = false;
 let originalFetchRef = globalThis.fetch.bind(globalThis);
+let activeRetryToast = null;
+
+function formatStatusPrefix(statusCode) {
+    if (statusCode === 503) return 'API 服务负载高';
+    if (statusCode === 429) return '模型/密钥用量已达上限';
+    return `API KEY 错误(${statusCode})`;
+}
+
+function showReplacingToast(level, message) {
+    const t = globalThis.toastr;
+    if (!t) return;
+    if (activeRetryToast) {
+        try {
+            t.clear?.(activeRetryToast, { force: true });
+        } catch {
+            activeRetryToast?.remove?.();
+        }
+        activeRetryToast = null;
+    }
+    const fn = t[level];
+    if (typeof fn === 'function') {
+        activeRetryToast = fn.call(t, message, 'ST Key Rotator') || null;
+    }
+}
 
 export function getContextSafe() {
     return globalThis.SillyTavern?.getContext?.() || null;
@@ -302,6 +326,14 @@ function installFetchInterceptor() {
                     `当前 Profile 下所有 API Key 对模型 "${model || 'default'}" 的今日 Quota 已用尽 (16:00 GMT+8 重置)。`,
                     'ST Key Rotator',
                 );
+            },
+            onRetryNotification: ({ type, statusCode, attempt, maxRetries, keyRetryIndex, keyMax }) => {
+                const prefix = formatStatusPrefix(statusCode);
+                if (type === 'rotate') {
+                    showReplacingToast('warning', `${prefix}，正以另一个 API KEY重试(${keyRetryIndex}/${keyMax})`);
+                } else {
+                    showReplacingToast('info', `${prefix}，正在重试(${attempt}/${maxRetries})`);
+                }
             },
             onStatusUpdate: refreshUI,
         });

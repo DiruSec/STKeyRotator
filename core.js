@@ -594,6 +594,7 @@ export async function executeWithKeyRotation({
     getProfileContext,
     applySecretKey,
     onAllQuotaExhausted,
+    onRetryNotification,
     onStatusUpdate,
     sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms)),
     now = () => Date.now(),
@@ -621,6 +622,8 @@ export async function executeWithKeyRotation({
     const triedKeys = new Set();
     let lastResponse = null;
     let shouldRotateNext = false;
+    let lastRotateStatusCode = null;
+    let rotateRetryCount = 0;
     let currentKey = null;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -667,6 +670,19 @@ export async function executeWithKeyRotation({
             currentKey = selection.key;
             profile.currentKeyIndex = selection.index;
 
+            if (attempt > 0 && shouldRotateNext && typeof onRetryNotification === 'function') {
+                rotateRetryCount += 1;
+                onRetryNotification({
+                    type: 'rotate',
+                    statusCode: lastRotateStatusCode,
+                    attempt,
+                    maxRetries,
+                    keyRetryIndex: rotateRetryCount,
+                    keyMax: Math.max(1, profile.keys.length - 1),
+                    nextKey: currentKey,
+                });
+            }
+
             if (secretKey && typeof applySecretKey === 'function') {
                 await applySecretKey(secretKey, currentKey);
             }
@@ -702,9 +718,18 @@ export async function executeWithKeyRotation({
         if (shouldRotate) {
             triedKeys.add(currentKey);
             shouldRotateNext = true;
+            lastRotateStatusCode = response.status;
         } else {
             // 5xx or same-key retry: keep currentKey, do NOT rotate
             shouldRotateNext = false;
+            if (typeof onRetryNotification === 'function') {
+                onRetryNotification({
+                    type: 'same-key',
+                    statusCode: response.status,
+                    attempt: attempt + 1,
+                    maxRetries,
+                });
+            }
         }
 
         // Cancel failed body before retrying to avoid resource leaks
