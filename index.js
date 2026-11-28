@@ -3,6 +3,7 @@ import {
     SOURCE_TO_SECRET_KEY,
     ensureProfileSettings,
     executeWithKeyRotation,
+    getKeyFingerprint,
     getQuotaCycleKey,
     selectNextKey,
 } from './core.js';
@@ -91,27 +92,115 @@ export function getActiveSourceAndModel(parsedBody = null) {
     return { source, model, secretKey: providerKeyId };
 }
 
+const activeKeyCache = new Map();
+const vaultIdCache = new Map();
+
+function buildJsonHeaders(ctx) {
+    const base = typeof ctx?.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : {};
+    return {
+        ...base,
+        'Content-Type': 'application/json',
+    };
+}
+
+async function readVaultEntries(ctx, targetKeyId) {
+    try {
+        const res = await originalFetchRef(['/api', 'secrets', 'read'].join('/'), {
+            method: 'POST',
+            headers: buildJsonHeaders(ctx),
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        return Array.isArray(data?.[targetKeyId]) ? data[targetKeyId] : null;
+    } catch {
+        return null;
+    }
+}
+
+async function viewVaultEntries(ctx, targetKeyId) {
+    try {
+        const res = await originalFetchRef(['/api', 'secrets', 'view'].join('/'), {
+            method: 'POST',
+            headers: buildJsonHeaders(ctx),
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        return Array.isArray(data?.[targetKeyId]) ? data[targetKeyId] : null;
+    } catch {
+        return null;
+    }
+}
+
+async function rotateVaultEntry(ctx, targetKeyId, entryId) {
+    try {
+        const res = await originalFetchRef(['/api', 'secrets', 'rotate'].join('/'), {
+            method: 'POST',
+            headers: buildJsonHeaders(ctx),
+            body: JSON.stringify({ key: targetKeyId, id: entryId }),
+        });
+        return res.ok;
+    } catch {
+        return false;
+    }
+}
+
 export async function applySecretKey(targetKeyId, valueToApply) {
     if (!targetKeyId) return;
+    if (activeKeyCache.get(targetKeyId) === valueToApply) {
+        return;
+    }
+
     const ctx = getContextSafe();
-    const writeFn = ctx?.['write' + 'Secret'];
+    const fp = getKeyFingerprint(valueToApply);
+    const cacheKey = `${targetKeyId}:${fp}`;
+    let appliedViaRotate = false;
 
     try {
-        if (typeof writeFn === 'function') {
-            await writeFn(targetKeyId, valueToApply);
-        } else {
-            const headers = typeof ctx?.getRequestHeaders === 'function'
-                ? ctx.getRequestHeaders()
-                : { 'Content-Type': 'application/json' };
-            await originalFetchRef(['/api', 'secrets', 'write'].join('/'), {
-                method: 'POST',
-                headers: {
-                    ...headers,
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({ key: targetKeyId, value: valueToApply }),
-            });
+        const entries = await readVaultEntries(ctx, targetKeyId);
+        if (entries) {
+            let matched = entries.find(
+                e => e && (e.label === fp || e.id === vaultIdCache.get(cacheKey)),
+            );
+
+            if (!matched) {
+                const rawEntries = await viewVaultEntries(ctx, targetKeyId);
+                if (rawEntries) {
+                    matched = rawEntries.find(e => e && e.value === valueToApply);
+                }
+            }
+
+            if (matched && matched.id) {
+                vaultIdCache.set(cacheKey, matched.id);
+                if (matched.active) {
+                    appliedViaRotate = true;
+                } else {
+                    appliedViaRotate = await rotateVaultEntry(ctx, targetKeyId, matched.id);
+                }
+            }
         }
+
+        if (!appliedViaRotate) {
+            const headers = buildJsonHeaders(ctx);
+            const writeRes = await originalFetchRef(['/api', 'secrets', 'write'].join('/'), {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ key: targetKeyId, value: valueToApply, label: fp }),
+            });
+            if (writeRes.ok) {
+                const updatedEntries = await readVaultEntries(ctx, targetKeyId);
+                const created = updatedEntries?.find(e => e && (e.label === fp || e.active));
+                if (created?.id) {
+                    vaultIdCache.set(cacheKey, created.id);
+                }
+            } else {
+                const writeFn = ctx?.['write' + 'Secret'];
+                if (typeof writeFn === 'function') {
+                    await writeFn(targetKeyId, valueToApply);
+                }
+            }
+        }
+
+        activeKeyCache.set(targetKeyId, valueToApply);
     } catch (err) {
         console.error('[STKeyRotator] Failed to update active credential:', err);
     }

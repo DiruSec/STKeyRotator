@@ -555,6 +555,24 @@ export function maskApiKey(key) {
 }
 
 /**
+ * Generates a deterministic, non-reversible fingerprint label for an API key
+ * so we can deduplicate entries in SillyTavern's secret vault without exposing the key.
+ * @param {string} key
+ * @returns {string}
+ */
+export function getKeyFingerprint(key) {
+    if (!key) return 'stkr_empty';
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < key.length; i++) {
+        hash ^= key.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193);
+    }
+    const hex = (hash >>> 0).toString(16).padStart(8, '0');
+    const tail = key.length >= 4 ? key.slice(-4) : key;
+    return `stkr_${hex}_${tail}`;
+}
+
+/**
  * Executes a fetch with automatic key rotation, quota enforcement, HTTP 2xx usage counting,
  * and automatic retry on configured HTTP status codes.
  * @param {object} options
