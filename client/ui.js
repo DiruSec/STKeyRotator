@@ -335,6 +335,25 @@ export function renderPanel(deps) {
     sameKeyRow.appendChild(sameKeyInput);
     retrySec.appendChild(sameKeyRow);
 
+    const countErrRow = document.createElement('div');
+    countErrRow.className = 'st-kr-row';
+    const countErrLabel = document.createElement('span');
+    countErrLabel.textContent = '计入限额的错误码:';
+    const countErrInput = document.createElement('input');
+    countErrInput.type = 'text';
+    countErrInput.className = 'text_pole';
+    countErrInput.style.flex = '1';
+    countErrInput.value = (profile.countErrorStatusCodes || []).join(', ');
+    countErrInput.placeholder = '例如: 400, 422（留空则仅 2xx 计入限额）';
+    countErrInput.addEventListener('change', () => {
+        profile.countErrorStatusCodes = parseStatusCodesInput(countErrInput.value);
+        countErrInput.value = profile.countErrorStatusCodes.join(', ');
+        saveSettings();
+    });
+    countErrRow.appendChild(countErrLabel);
+    countErrRow.appendChild(countErrInput);
+    retrySec.appendChild(countErrRow);
+
     const retryParamsRow = document.createElement('div');
     retryParamsRow.className = 'st-kr-row';
 

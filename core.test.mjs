@@ -436,3 +436,56 @@ test('when every key is exhausted the final upstream error body remains readable
     assert.equal(response.status, 429);
     assert.equal(await response.text(), 'rate limit details');
 });
+
+test('countErrorStatusCodes also counts specified error status codes toward quota', async () => {
+    const nowMs = Date.UTC(2026, 10, 29, 9, 0, 0);
+    const root = {};
+    const profile = ensureProfileSettings(root, 'prof-count-err');
+    profile.keys = ['k1', 'k2'];
+    profile.currentKeyIndex = 0;
+    profile.rotationMode = 'on-error-or-quota';
+    profile.rotateStatusCodes = [429];
+    profile.sameKeyRetryStatusCodes = [];
+    profile.countErrorStatusCodes = [400, 429];
+    profile.maxRetries = 2;
+    profile.retryDelayMs = 0;
+    profile.parsedQuotaConfig = parseQuotaConfig(`
+models:
+  gemini-2.5-flash: 1
+`).config;
+
+    let activeSecret = '';
+    const calls = [];
+    let step = 0;
+    const mockFetch = async () => {
+        calls.push(activeSecret);
+        step++;
+        if (step === 1) return new Response('bad request', { status: 400 });
+        return new Response('ok', { status: 200 });
+    };
+
+    const runReq = () => executeWithKeyRotation({
+        originalFetch: mockFetch,
+        input: '/api/backends/chat-completions/generate',
+        init: { method: 'POST', body: '{}' },
+        getProfileContext: () => ({
+            enabled: true,
+            profile,
+            usageStore: root.usage,
+            secretKey: 'api_key_makersuite',
+            model: 'gemini-2.5-flash',
+            save: () => {},
+        }),
+        applySecretKey: async (_sk, key) => { activeSecret = key; },
+        now: () => nowMs,
+    });
+
+    const r1 = await runReq();
+    assert.equal(r1.status, 400);
+    assert.equal(getUsageCount(root.usage, 'k1', 'gemini-2.5-flash', nowMs), 1);
+
+    const r2 = await runReq();
+    assert.equal(r2.status, 200);
+    assert.deepEqual(calls, ['k1', 'k2']);
+    assert.equal(getUsageCount(root.usage, 'k2', 'gemini-2.5-flash', nowMs), 1);
+});

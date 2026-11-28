@@ -302,6 +302,11 @@ export function parseQuotaConfig(rawText) {
             .map(n => parseInt(n, 10))
             .filter(n => Number.isInteger(n) && n >= 100 && n <= 599);
     }
+    if (Array.isArray(parsed.count_error_status_codes)) {
+        normalized.count_error_status_codes = parsed.count_error_status_codes
+            .map(n => parseInt(n, 10))
+            .filter(n => Number.isInteger(n) && n >= 100 && n <= 599);
+    }
     if (parsed.max_retries !== undefined) {
         normalized.max_retries = Math.max(0, parseInt(parsed.max_retries, 10) || 0);
     }
@@ -578,6 +583,7 @@ export function createDefaultProfileSettings() {
         rotationMode: 'round-robin', // 'round-robin' | 'on-error-or-quota'
         rotateStatusCodes: [...DEFAULT_ROTATE_STATUS_CODES],
         sameKeyRetryStatusCodes: [...DEFAULT_SAME_KEY_RETRY_STATUS_CODES],
+        countErrorStatusCodes: [],
         maxRetries: DEFAULT_MAX_RETRIES,
         retryDelayMs: DEFAULT_RETRY_DELAY_MS,
         quotaConfigText: [
@@ -626,6 +632,9 @@ export function ensureProfileSettings(rootSettings, profileId = DEFAULT_PROFILE_
         }
         if (!Array.isArray(p.sameKeyRetryStatusCodes)) {
             p.sameKeyRetryStatusCodes = [...def.sameKeyRetryStatusCodes];
+        }
+        if (!Array.isArray(p.countErrorStatusCodes)) {
+            p.countErrorStatusCodes = [];
         }
         if (typeof p.maxRetries !== 'number') p.maxRetries = def.maxRetries;
         if (typeof p.retryDelayMs !== 'number') p.retryDelayMs = def.retryDelayMs;
@@ -733,6 +742,11 @@ export async function executeWithKeyRotation({
             ? config.same_key_retry_status_codes
             : (profile.sameKeyRetryStatusCodes || DEFAULT_SAME_KEY_RETRY_STATUS_CODES),
     );
+    const countErrorCodes = new Set(
+        Array.isArray(config.count_error_status_codes)
+            ? config.count_error_status_codes
+            : (profile.countErrorStatusCodes || []),
+    );
     const maxRetries = typeof config.max_retries === 'number' ? config.max_retries : (profile.maxRetries ?? DEFAULT_MAX_RETRIES);
     const retryDelayMs = typeof config.retry_delay_ms === 'number' ? config.retry_delay_ms : (profile.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
 
@@ -827,7 +841,11 @@ export async function executeWithKeyRotation({
         const upstream = Number(response.headers.get('X-ST-Upstream-Status'));
         const status = Number.isInteger(upstream) && upstream >= 400 && upstream <= 599 ? upstream : response.status;
 
-        if (status >= 200 && status < 300) {
+        const shouldCountUsage =
+            (status >= 200 && status < 300) ||
+            countErrorCodes.has(status);
+
+        if (shouldCountUsage) {
             const modelKey = resolveUsageModelKey(config, model);
             if (typeof commitUsageIncrement === 'function') {
                 await commitUsageIncrement(currentKey, modelKey, now());
@@ -840,6 +858,9 @@ export async function executeWithKeyRotation({
             if (typeof onStatusUpdate === 'function') {
                 onStatusUpdate();
             }
+        }
+
+        if (status >= 200 && status < 300) {
             return response;
         }
 
