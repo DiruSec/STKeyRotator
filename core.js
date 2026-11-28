@@ -1,6 +1,7 @@
 // Core pure logic for ST Key Rotator (Browser & Node.js compatible)
 
-export const DEFAULT_RETRY_STATUS_CODES = [429, 500, 502, 503, 504];
+export const DEFAULT_ROTATE_STATUS_CODES = [429, 401, 403];
+export const DEFAULT_SAME_KEY_RETRY_STATUS_CODES = [500, 502, 503, 504];
 export const DEFAULT_MAX_RETRIES = 3;
 export const DEFAULT_RETRY_DELAY_MS = 300;
 export const DEFAULT_PROFILE_ID = '__default__';
@@ -274,8 +275,14 @@ export function parseQuotaConfig(rawText) {
         }
     }
 
-    if (Array.isArray(parsed.retry_status_codes)) {
-        normalized.retry_status_codes = parsed.retry_status_codes
+    const rotateCodesRaw = parsed.rotate_status_codes ?? parsed.retry_status_codes;
+    if (Array.isArray(rotateCodesRaw)) {
+        normalized.rotate_status_codes = rotateCodesRaw
+            .map(n => parseInt(n, 10))
+            .filter(n => Number.isInteger(n) && n >= 100 && n <= 599);
+    }
+    if (Array.isArray(parsed.same_key_retry_status_codes)) {
+        normalized.same_key_retry_status_codes = parsed.same_key_retry_status_codes
             .map(n => parseInt(n, 10))
             .filter(n => Number.isInteger(n) && n >= 100 && n <= 599);
     }
@@ -454,7 +461,8 @@ export function createDefaultProfileSettings() {
         keys: [],
         currentKeyIndex: 0,
         rotationMode: 'round-robin', // 'round-robin' | 'on-error-or-quota'
-        retryStatusCodes: [...DEFAULT_RETRY_STATUS_CODES],
+        rotateStatusCodes: [...DEFAULT_ROTATE_STATUS_CODES],
+        sameKeyRetryStatusCodes: [...DEFAULT_SAME_KEY_RETRY_STATUS_CODES],
         maxRetries: DEFAULT_MAX_RETRIES,
         retryDelayMs: DEFAULT_RETRY_DELAY_MS,
         quotaConfigText: [
@@ -496,7 +504,14 @@ export function ensureProfileSettings(rootSettings, profileId = DEFAULT_PROFILE_
         if (!Array.isArray(p.keys)) p.keys = [];
         if (typeof p.currentKeyIndex !== 'number') p.currentKeyIndex = 0;
         if (!['round-robin', 'on-error-or-quota'].includes(p.rotationMode)) p.rotationMode = def.rotationMode;
-        if (!Array.isArray(p.retryStatusCodes)) p.retryStatusCodes = [...def.retryStatusCodes];
+        if (!Array.isArray(p.rotateStatusCodes)) {
+            p.rotateStatusCodes = Array.isArray(p.retryStatusCodes)
+                ? [...p.retryStatusCodes]
+                : [...def.rotateStatusCodes];
+        }
+        if (!Array.isArray(p.sameKeyRetryStatusCodes)) {
+            p.sameKeyRetryStatusCodes = [...def.sameKeyRetryStatusCodes];
+        }
         if (typeof p.maxRetries !== 'number') p.maxRetries = def.maxRetries;
         if (typeof p.retryDelayMs !== 'number') p.retryDelayMs = def.retryDelayMs;
         if (typeof p.quotaConfigText !== 'string') p.quotaConfigText = def.quotaConfigText;
@@ -572,75 +587,84 @@ export async function executeWithKeyRotation({
 
     const { profile, usageStore, secretKey, model, save } = ctx;
     const config = profile.parsedQuotaConfig || { default_quota: 0, models: {}, keys: {} };
-    const retryCodes = new Set(
-        Array.isArray(config.retry_status_codes) && config.retry_status_codes.length > 0
-            ? config.retry_status_codes
-            : profile.retryStatusCodes,
+    const rotateCodes = new Set(
+        Array.isArray(config.rotate_status_codes) && config.rotate_status_codes.length > 0
+            ? config.rotate_status_codes
+            : (profile.rotateStatusCodes || DEFAULT_ROTATE_STATUS_CODES),
+    );
+    const sameKeyRetryCodes = new Set(
+        Array.isArray(config.same_key_retry_status_codes)
+            ? config.same_key_retry_status_codes
+            : (profile.sameKeyRetryStatusCodes || DEFAULT_SAME_KEY_RETRY_STATUS_CODES),
     );
     const maxRetries = typeof config.max_retries === 'number' ? config.max_retries : (profile.maxRetries ?? DEFAULT_MAX_RETRIES);
     const retryDelayMs = typeof config.retry_delay_ms === 'number' ? config.retry_delay_ms : (profile.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
 
     const triedKeys = new Set();
     let lastResponse = null;
+    let shouldRotateNext = false;
+    let currentKey = null;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
         if (init?.signal?.aborted) {
             throw new DOMException('Aborted', 'AbortError');
         }
 
-        const selection = selectNextKey({
-            keys: profile.keys,
-            currentIndex: profile.currentKeyIndex,
-            strategy: attempt === 0 ? profile.rotationMode : 'round-robin',
-            forceAdvance: attempt > 0,
-            usageStore,
-            config,
-            model,
-            excludeKeys: triedKeys,
-            nowMs: now(),
-        });
+        if (attempt === 0 || shouldRotateNext || !currentKey) {
+            const selection = selectNextKey({
+                keys: profile.keys,
+                currentIndex: profile.currentKeyIndex,
+                strategy: attempt === 0 ? profile.rotationMode : 'round-robin',
+                forceAdvance: attempt > 0 && shouldRotateNext,
+                usageStore,
+                config,
+                model,
+                excludeKeys: triedKeys,
+                nowMs: now(),
+            });
 
-        if (!selection) {
-            if (attempt === 0) {
-                if (typeof onAllQuotaExhausted === 'function') {
-                    onAllQuotaExhausted(model);
-                }
-                return new Response(
-                    JSON.stringify({
-                        error: {
-                            message: `All API keys have reached their daily quota for model "${model || 'default'}".`,
-                            type: 'quota_exhausted',
+            if (!selection) {
+                if (attempt === 0) {
+                    if (typeof onAllQuotaExhausted === 'function') {
+                        onAllQuotaExhausted(model);
+                    }
+                    return new Response(
+                        JSON.stringify({
+                            error: {
+                                message: `All API keys have reached their daily quota for model "${model || 'default'}".`,
+                                type: 'quota_exhausted',
+                            },
+                        }),
+                        {
+                            status: 429,
+                            statusText: 'Too Many Requests (All Keys Quota Exhausted)',
+                            headers: { 'Content-Type': 'application/json' },
                         },
-                    }),
-                    {
-                        status: 429,
-                        statusText: 'Too Many Requests (All Keys Quota Exhausted)',
-                        headers: { 'Content-Type': 'application/json' },
-                    },
-                );
+                    );
+                }
+                // No more untried keys left during retry loop; return last response
+                return lastResponse;
             }
-            // No more untried keys left during retry loop; return last response
-            return lastResponse;
-        }
 
-        profile.currentKeyIndex = selection.index;
-        triedKeys.add(selection.key);
+            currentKey = selection.key;
+            profile.currentKeyIndex = selection.index;
 
-        if (secretKey && typeof applySecretKey === 'function') {
-            await applySecretKey(secretKey, selection.key);
-        }
-        if (typeof save === 'function') {
-            save();
-        }
-        if (typeof onStatusUpdate === 'function') {
-            onStatusUpdate();
+            if (secretKey && typeof applySecretKey === 'function') {
+                await applySecretKey(secretKey, currentKey);
+            }
+            if (typeof save === 'function') {
+                save();
+            }
+            if (typeof onStatusUpdate === 'function') {
+                onStatusUpdate();
+            }
         }
 
         const response = await originalFetch(input, init);
         lastResponse = response;
 
         if (response.status >= 200 && response.status < 300) {
-            recordSuccessUsage(usageStore, selection.key, model, now());
+            recordSuccessUsage(usageStore, currentKey, model, now());
             if (typeof save === 'function') {
                 save();
             }
@@ -650,8 +674,19 @@ export async function executeWithKeyRotation({
             return response;
         }
 
-        if (!retryCodes.has(response.status) || attempt === maxRetries) {
+        const shouldRotate = rotateCodes.has(response.status);
+        const shouldRetrySameKey = !shouldRotate && sameKeyRetryCodes.has(response.status);
+
+        if ((!shouldRotate && !shouldRetrySameKey) || attempt === maxRetries) {
             return response;
+        }
+
+        if (shouldRotate) {
+            triedKeys.add(currentKey);
+            shouldRotateNext = true;
+        } else {
+            // 5xx or same-key retry: keep currentKey, do NOT rotate
+            shouldRotateNext = false;
         }
 
         // Cancel failed body before retrying to avoid resource leaks

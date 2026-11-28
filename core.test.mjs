@@ -47,7 +47,7 @@ max_retries: 4
     assert.equal(resYaml.config.models['gemini-2.5-pro'], 50);
     assert.equal(resYaml.config.keys['key-A']['gemini-2.5-pro'], 100);
     assert.equal(resYaml.config.keys['key-B'].default, 25);
-    assert.deepEqual(resYaml.config.retry_status_codes, [429, 503]);
+    assert.deepEqual(resYaml.config.rotate_status_codes, [429, 503]);
     assert.equal(resYaml.config.max_retries, 4);
 
     const jsonCfg = JSON.stringify({
@@ -93,7 +93,8 @@ test('executeWithKeyRotation counts only HTTP 2xx, retries on configured status 
     profile.keys = ['k1', 'k2', 'k3'];
     profile.currentKeyIndex = 0;
     profile.rotationMode = 'on-error-or-quota';
-    profile.retryStatusCodes = [429, 503];
+    profile.rotateStatusCodes = [429, 401, 403];
+    profile.sameKeyRetryStatusCodes = [500, 502, 503, 504];
     profile.maxRetries = 3;
     profile.retryDelayMs = 0;
     profile.parsedQuotaConfig = parseQuotaConfig(`
@@ -176,4 +177,53 @@ test('Profile settings are isolated per Connection Profile', () => {
     assert.equal(ensureProfileSettings(root, 'profile-alpha').enabled, false);
     assert.deepEqual(ensureProfileSettings(root, 'profile-beta').keys, ['beta-key-1', 'beta-key-2']);
     assert.equal(ensureProfileSettings(root, 'profile-beta').enabled, true);
+});
+
+test('5xx errors do NOT rotate API keys (same-key retry only), while 4xx rotates', async () => {
+    const root = {};
+    const profile = ensureProfileSettings(root, 'prof-5xx');
+    profile.keys = ['k1', 'k2'];
+    profile.currentKeyIndex = 0;
+    profile.rotationMode = 'on-error-or-quota';
+    profile.rotateStatusCodes = [429, 401, 403];
+    profile.sameKeyRetryStatusCodes = [500, 502, 503, 504];
+    profile.maxRetries = 3;
+    profile.retryDelayMs = 0;
+
+    const nowMs = Date.UTC(2026, 10, 29, 9, 0, 0);
+    let activeSecret = '';
+    const calls = [];
+    let step = 0;
+
+    // step 1: k1 gets 503 -> should retry with SAME key k1 (NO rotation)
+    // step 2: k1 gets 429 -> should rotate to k2
+    // step 3: k2 gets 200 -> succeeds and counts only k2
+    const mockFetch = async () => {
+        calls.push(activeSecret);
+        step++;
+        if (step === 1) return new Response('upstream 503', { status: 503 });
+        if (step === 2) return new Response('rate limit 429', { status: 429 });
+        return new Response('ok', { status: 200 });
+    };
+
+    const res = await executeWithKeyRotation({
+        originalFetch: mockFetch,
+        input: '/api/backends/chat-completions/generate',
+        init: { method: 'POST', body: '{}' },
+        getProfileContext: () => ({
+            enabled: true,
+            profile,
+            usageStore: root.usage,
+            secretKey: 'api_key_makersuite',
+            model: 'gemini-2.5-flash',
+            save: () => {},
+        }),
+        applySecretKey: async (_sk, key) => { activeSecret = key; },
+        now: () => nowMs,
+    });
+
+    assert.equal(res.status, 200);
+    assert.deepEqual(calls, ['k1', 'k1', 'k2']);
+    assert.equal(getUsageCount(root.usage, 'k1', 'gemini-2.5-flash', nowMs), 0);
+    assert.equal(getUsageCount(root.usage, 'k2', 'gemini-2.5-flash', nowMs), 1);
 });

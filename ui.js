@@ -266,27 +266,46 @@ export function renderPanel(deps) {
 
     const retryTitle = document.createElement('div');
     retryTitle.className = 'st-kr-section-title';
-    retryTitle.textContent = 'HTTP 状态码自动重试';
+    retryTitle.textContent = 'HTTP 状态码重试与轮转策略';
     retrySec.appendChild(retryTitle);
 
     const codesRow = document.createElement('div');
     codesRow.className = 'st-kr-row';
     const codesLabel = document.createElement('span');
-    codesLabel.textContent = '触发重试的状态码:';
+    codesLabel.textContent = '轮转 Key 并重试 (4xx):';
     const codesInput = document.createElement('input');
     codesInput.type = 'text';
     codesInput.className = 'text_pole';
     codesInput.style.flex = '1';
-    codesInput.value = profile.retryStatusCodes.join(', ');
-    codesInput.placeholder = '例如: 429, 500, 502, 503, 504';
+    codesInput.value = profile.rotateStatusCodes.join(', ');
+    codesInput.placeholder = '例如: 429, 401, 403';
     codesInput.addEventListener('change', () => {
-        profile.retryStatusCodes = parseStatusCodesInput(codesInput.value);
-        codesInput.value = profile.retryStatusCodes.join(', ');
+        profile.rotateStatusCodes = parseStatusCodesInput(codesInput.value);
+        codesInput.value = profile.rotateStatusCodes.join(', ');
         saveSettings();
     });
     codesRow.appendChild(codesLabel);
     codesRow.appendChild(codesInput);
     retrySec.appendChild(codesRow);
+
+    const sameKeyRow = document.createElement('div');
+    sameKeyRow.className = 'st-kr-row';
+    const sameKeyLabel = document.createElement('span');
+    sameKeyLabel.textContent = '仅原 Key 重试不轮转 (5xx):';
+    const sameKeyInput = document.createElement('input');
+    sameKeyInput.type = 'text';
+    sameKeyInput.className = 'text_pole';
+    sameKeyInput.style.flex = '1';
+    sameKeyInput.value = profile.sameKeyRetryStatusCodes.join(', ');
+    sameKeyInput.placeholder = '例如: 500, 502, 503, 504（留空则 5xx 不重试）';
+    sameKeyInput.addEventListener('change', () => {
+        profile.sameKeyRetryStatusCodes = parseStatusCodesInput(sameKeyInput.value);
+        sameKeyInput.value = profile.sameKeyRetryStatusCodes.join(', ');
+        saveSettings();
+    });
+    sameKeyRow.appendChild(sameKeyLabel);
+    sameKeyRow.appendChild(sameKeyInput);
+    retrySec.appendChild(sameKeyRow);
 
     const retryParamsRow = document.createElement('div');
     retryParamsRow.className = 'st-kr-row';
