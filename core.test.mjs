@@ -1,0 +1,179 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+    getQuotaCycleKey,
+    getNextResetTimestamp,
+    parseQuotaConfig,
+    getEffectiveQuota,
+    getUsageCount,
+    recordSuccessUsage,
+    isQuotaReached,
+    selectNextKey,
+    ensureProfileSettings,
+    executeWithKeyRotation,
+} from './core.js';
+
+test('Quota cycle resets daily at 16:00 GMT+8 (08:00 UTC)', () => {
+    // 2026-11-29 15:59:59 GMT+8 === 2026-11-29 07:59:59 UTC
+    const beforeReset = Date.UTC(2026, 10, 29, 7, 59, 59);
+    // 2026-11-29 16:00:00 GMT+8 === 2026-11-29 08:00:00 UTC
+    const atReset = Date.UTC(2026, 10, 29, 8, 0, 0);
+
+    assert.equal(getQuotaCycleKey(beforeReset), '2026-11-28');
+    assert.equal(getQuotaCycleKey(atReset), '2026-11-29');
+
+    assert.equal(getNextResetTimestamp(beforeReset), atReset);
+    assert.equal(getNextResetTimestamp(atReset), Date.UTC(2026, 10, 30, 8, 0, 0));
+});
+
+test('parseQuotaConfig supports both YAML and JSON', () => {
+    const yamlCfg = `
+# comment
+default_quota: 10
+models:
+  gemini-2.5-pro: 50
+  gemini-2.5-flash: 500
+keys:
+  "key-A":
+    gemini-2.5-pro: 100
+  "key-B":
+    default: 25
+retry_status_codes: [429, 503]
+max_retries: 4
+`;
+    const resYaml = parseQuotaConfig(yamlCfg);
+    assert.equal(resYaml.ok, true);
+    assert.equal(resYaml.config.default_quota, 10);
+    assert.equal(resYaml.config.models['gemini-2.5-pro'], 50);
+    assert.equal(resYaml.config.keys['key-A']['gemini-2.5-pro'], 100);
+    assert.equal(resYaml.config.keys['key-B'].default, 25);
+    assert.deepEqual(resYaml.config.retry_status_codes, [429, 503]);
+    assert.equal(resYaml.config.max_retries, 4);
+
+    const jsonCfg = JSON.stringify({
+        default_quota: 5,
+        models: { 'gpt-4o': 40 },
+        keys: { 'key-C': { 'gpt-4o': 80 } },
+    });
+    const resJson = parseQuotaConfig(jsonCfg);
+    assert.equal(resJson.ok, true);
+    assert.equal(getEffectiveQuota(resJson.config, 'key-C', 'gpt-4o'), 80);
+    assert.equal(getEffectiveQuota(resJson.config, 'key-D', 'gpt-4o'), 40);
+    assert.equal(getEffectiveQuota(resJson.config, 'key-D', 'other-model'), 5);
+});
+
+test('Per-key per-model quota isolation & automatic cycle reset at 16:00 GMT+8', () => {
+    const usage = { cycleKey: '2026-11-28', counts: {} };
+    const beforeReset = Date.UTC(2026, 10, 29, 7, 50, 0);
+    const afterReset = Date.UTC(2026, 10, 29, 8, 5, 0);
+
+    const cfg = parseQuotaConfig(`
+models:
+  model-a: 2
+  model-b: 5
+`).config;
+
+    recordSuccessUsage(usage, 'k1', 'model-a', beforeReset);
+    recordSuccessUsage(usage, 'k1', 'model-a', beforeReset);
+    assert.equal(getUsageCount(usage, 'k1', 'model-a', beforeReset), 2);
+    assert.equal(isQuotaReached(usage, cfg, 'k1', 'model-a', beforeReset), true);
+    // model-b on k1 is still independent and under quota
+    assert.equal(isQuotaReached(usage, cfg, 'k1', 'model-b', beforeReset), false);
+    // k2 on model-a is still independent and under quota
+    assert.equal(isQuotaReached(usage, cfg, 'k2', 'model-a', beforeReset), false);
+
+    // After 16:00 GMT+8, counts reset automatically
+    assert.equal(getUsageCount(usage, 'k1', 'model-a', afterReset), 0);
+    assert.equal(isQuotaReached(usage, cfg, 'k1', 'model-a', afterReset), false);
+});
+
+test('executeWithKeyRotation counts only HTTP 2xx, retries on configured status codes, and skips quota-exhausted keys', async () => {
+    const root = {};
+    const profile = ensureProfileSettings(root, 'prof-1');
+    profile.keys = ['k1', 'k2', 'k3'];
+    profile.currentKeyIndex = 0;
+    profile.rotationMode = 'on-error-or-quota';
+    profile.retryStatusCodes = [429, 503];
+    profile.maxRetries = 3;
+    profile.retryDelayMs = 0;
+    profile.parsedQuotaConfig = parseQuotaConfig(`
+models:
+  gemini-2.5-pro: 1
+`).config;
+
+    const nowMs = Date.UTC(2026, 10, 29, 9, 0, 0);
+    let activeSecret = '';
+    const calls = [];
+
+    // 1st request: k1 returns 429 -> should NOT count 2xx, should retry with k2 -> returns 200 -> k2 count becomes 1
+    let step = 0;
+    const mockFetch1 = async () => {
+        calls.push(activeSecret);
+        step++;
+        if (step === 1) return new Response('rate limit', { status: 429 });
+        return new Response('ok', { status: 200 });
+    };
+
+    const res1 = await executeWithKeyRotation({
+        originalFetch: mockFetch1,
+        input: '/api/backends/chat-completions/generate',
+        init: { method: 'POST', body: '{}' },
+        getProfileContext: () => ({
+            enabled: true,
+            profile,
+            usageStore: root.usage,
+            secretKey: 'api_key_makersuite',
+            model: 'gemini-2.5-pro',
+            save: () => {},
+        }),
+        applySecretKey: async (_sk, key) => { activeSecret = key; },
+        now: () => nowMs,
+    });
+
+    assert.equal(res1.status, 200);
+    assert.deepEqual(calls, ['k1', 'k2']);
+    assert.equal(getUsageCount(root.usage, 'k1', 'gemini-2.5-pro', nowMs), 0);
+    assert.equal(getUsageCount(root.usage, 'k2', 'gemini-2.5-pro', nowMs), 1);
+
+    // 2nd request: k2 has reached quota (1/1), so it must automatically rotate to k3 before sending!
+    const calls2 = [];
+    const mockFetch2 = async () => {
+        calls2.push(activeSecret);
+        return new Response('ok', { status: 201 });
+    };
+
+    const res2 = await executeWithKeyRotation({
+        originalFetch: mockFetch2,
+        input: '/api/backends/chat-completions/generate',
+        init: { method: 'POST', body: '{}' },
+        getProfileContext: () => ({
+            enabled: true,
+            profile,
+            usageStore: root.usage,
+            secretKey: 'api_key_makersuite',
+            model: 'gemini-2.5-pro',
+            save: () => {},
+        }),
+        applySecretKey: async (_sk, key) => { activeSecret = key; },
+        now: () => nowMs,
+    });
+
+    assert.equal(res2.status, 201);
+    assert.deepEqual(calls2, ['k3']);
+    assert.equal(getUsageCount(root.usage, 'k3', 'gemini-2.5-pro', nowMs), 1);
+});
+
+test('Profile settings are isolated per Connection Profile', () => {
+    const root = {};
+    const p1 = ensureProfileSettings(root, 'profile-alpha');
+    const p2 = ensureProfileSettings(root, 'profile-beta');
+
+    p1.keys.push('alpha-key-1');
+    p1.enabled = false;
+    p2.keys.push('beta-key-1', 'beta-key-2');
+
+    assert.deepEqual(ensureProfileSettings(root, 'profile-alpha').keys, ['alpha-key-1']);
+    assert.equal(ensureProfileSettings(root, 'profile-alpha').enabled, false);
+    assert.deepEqual(ensureProfileSettings(root, 'profile-beta').keys, ['beta-key-1', 'beta-key-2']);
+    assert.equal(ensureProfileSettings(root, 'profile-beta').enabled, true);
+});

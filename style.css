@@ -1,0 +1,141 @@
+.st-kr-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 8px 4px;
+    font-size: 0.92em;
+}
+
+.st-kr-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.st-kr-row-between {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.st-kr-profile-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--SmartThemeBorderColor, #555);
+    background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.25));
+    font-weight: 600;
+}
+
+.st-kr-section {
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    border-radius: 6px;
+    padding: 8px 10px;
+    background: rgba(0, 0, 0, 0.12);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.st-kr-section-title {
+    font-weight: 600;
+    font-size: 0.95em;
+    opacity: 0.92;
+}
+
+.st-kr-key-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 260px;
+    overflow-y: auto;
+}
+
+.st-kr-key-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    background: rgba(255, 255, 255, 0.03);
+}
+
+.st-kr-key-item.is-active {
+    border-color: #6ccf70;
+    background: rgba(108, 207, 112, 0.08);
+}
+
+.st-kr-key-item.is-exhausted {
+    border-color: #e06c75;
+    background: rgba(224, 108, 117, 0.08);
+}
+
+.st-kr-key-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+}
+
+.st-kr-key-text {
+    font-family: monospace;
+    word-break: break-all;
+    font-size: 0.92em;
+}
+
+.st-kr-badge {
+    font-size: 0.8em;
+    padding: 2px 6px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.1);
+    white-space: nowrap;
+}
+
+.st-kr-badge.active {
+    background: rgba(108, 207, 112, 0.25);
+    color: #9be79e;
+}
+
+.st-kr-badge.exhausted {
+    background: rgba(224, 108, 117, 0.25);
+    color: #f39ca3;
+}
+
+.st-kr-key-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.st-kr-textarea {
+    width: 100%;
+    box-sizing: border-box;
+    font-family: monospace;
+    font-size: 0.88em;
+    min-height: 130px;
+    resize: vertical;
+}
+
+.st-kr-hint {
+    font-size: 0.84em;
+    opacity: 0.78;
+}
+
+.st-kr-status-ok {
+    color: #8ce08f;
+    font-size: 0.86em;
+}
+
+.st-kr-status-err {
+    color: #f08088;
+    font-size: 0.86em;
+}
