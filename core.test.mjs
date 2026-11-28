@@ -345,3 +345,45 @@ models:
     assert.deepEqual(calls, ['k2']);
     assert.equal(sharedServerStore.counts.k2['gemini-2.5-flash'], 1);
 });
+
+test('preserved upstream status drives rotation through a rewritten HTTP 200', async () => {
+    const root = {};
+    const profile = ensureProfileSettings(root, 'relay');
+    Object.assign(profile, { keys: ['first', 'second'], rotationMode: 'on-error-or-quota', retryDelayMs: 0 });
+    const scope = {};
+    const init = { method: 'POST', body: '{}', [Symbol.for('st-key-rotator.request-scope')]: scope };
+    const attemptedKeys = [];
+    const countedKeys = [];
+    let activeKey;
+    const response = await executeWithKeyRotation({
+        input: '/api/backends/chat-completions/generate',
+        init,
+        getProfileContext: () => ({ enabled: true, profile, usageStore: root.usage, secretKey: 'provider', model: 'model' }),
+        applySecretKey: async (_provider, key) => { activeKey = key; },
+        commitUsageIncrement: async key => { countedKeys.push(key); },
+        originalFetch: async (_input, options) => {
+            assert.equal(options[Symbol.for('st-key-rotator.request-scope')], scope);
+            attemptedKeys.push(activeKey);
+            return activeKey === 'first'
+                ? new Response('{"error":true}', { headers: { 'X-ST-Upstream-Status': '429' } })
+                : new Response('success');
+        },
+    });
+    assert.equal(await response.text(), 'success');
+    assert.deepEqual(attemptedKeys, ['first', 'second']);
+    assert.deepEqual(countedKeys, ['second']);
+});
+
+test('when every key is exhausted the final upstream error body remains readable', async () => {
+    const root = {};
+    const profile = ensureProfileSettings(root, 'relay');
+    Object.assign(profile, { keys: ['only'], retryDelayMs: 0 });
+    const response = await executeWithKeyRotation({
+        input: '/api/backends/chat-completions/generate',
+        init: { method: 'POST', body: '{}' },
+        getProfileContext: () => ({ enabled: true, profile, usageStore: root.usage, secretKey: 'provider', model: 'model' }),
+        originalFetch: async () => new Response('rate limit details', { status: 429 }),
+    });
+    assert.equal(response.status, 429);
+    assert.equal(await response.text(), 'rate limit details');
+});

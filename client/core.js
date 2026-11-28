@@ -732,9 +732,6 @@ export async function executeWithKeyRotation({
                 });
             }
 
-            if (secretKey && typeof applySecretKey === 'function') {
-                await applySecretKey(secretKey, currentKey);
-            }
             if (typeof save === 'function') {
                 save();
             }
@@ -743,10 +740,18 @@ export async function executeWithKeyRotation({
             }
         }
 
+        if (secretKey && typeof applySecretKey === 'function') {
+            await applySecretKey(secretKey, currentKey);
+        }
+        init?.signal?.throwIfAborted();
+        // Keep the original error body available when no usable key remains.
+        if (lastResponse) await lastResponse.body?.cancel();
         const response = await originalFetch(input, init);
         lastResponse = response;
+        const upstream = Number(response.headers.get('X-ST-Upstream-Status'));
+        const status = Number.isInteger(upstream) && upstream >= 400 && upstream <= 599 ? upstream : response.status;
 
-        if (response.status >= 200 && response.status < 300) {
+        if (status >= 200 && status < 300) {
             const modelKey = resolveUsageModelKey(config, model);
             if (typeof commitUsageIncrement === 'function') {
                 await commitUsageIncrement(currentKey, modelKey, now());
@@ -762,8 +767,8 @@ export async function executeWithKeyRotation({
             return response;
         }
 
-        const shouldRotate = rotateCodes.has(response.status);
-        const shouldRetrySameKey = !shouldRotate && sameKeyRetryCodes.has(response.status);
+        const shouldRotate = rotateCodes.has(status);
+        const shouldRetrySameKey = !shouldRotate && sameKeyRetryCodes.has(status);
 
         if ((!shouldRotate && !shouldRetrySameKey) || attempt === maxRetries) {
             return response;
@@ -772,25 +777,18 @@ export async function executeWithKeyRotation({
         if (shouldRotate) {
             triedKeys.add(currentKey);
             shouldRotateNext = true;
-            lastRotateStatusCode = response.status;
+            lastRotateStatusCode = status;
         } else {
             // 5xx or same-key retry: keep currentKey, do NOT rotate
             shouldRotateNext = false;
             if (typeof onRetryNotification === 'function') {
                 onRetryNotification({
                     type: 'same-key',
-                    statusCode: response.status,
+                    statusCode: status,
                     attempt: attempt + 1,
                     maxRetries,
                 });
             }
-        }
-
-        // Cancel failed body before retrying to avoid resource leaks
-        try {
-            await response.body?.cancel?.();
-        } catch {
-            // ignore cancel errors
         }
 
         if (retryDelayMs > 0) {

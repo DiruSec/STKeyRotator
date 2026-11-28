@@ -6,6 +6,6 @@
     "js": "client/index.js",
     "css": "client/style.css",
     "author": "STKeyRotator",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "auto_update": false
 }

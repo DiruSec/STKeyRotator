@@ -20,6 +20,10 @@ SillyTavern API Key 自动轮转、HTTP 状态码分级重试、模型独立/合
    - 每次请求选 Key 前都会重新读取最新用量数据，防止多用户并发超额。
    - 内置服务端插件（`server/index.js`）支持跨设备/全用户持久化；未安装服务端插件时自动降级为同浏览器 `localStorage` 跨用户共享。
 
+## BackgroundGen 兼容性
+
+与 BackgroundGen 1.2.0 一起使用时，同一次逻辑生成的各次重试保留主回复身份，两个扩展可以按任一顺序加载。若部署的 SillyTavern 通过 `X-ST-Upstream-Status` 暴露上游错误状态，轮转器会使用该状态判断换 Key 或重试。HTTP 200 的流已开始发送后，流内错误沿用 SillyTavern 的错误处理，轮转器仍按 HTTP 2xx 计数。
+
 ## 仓库结构
 
 ```text

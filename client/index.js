@@ -13,6 +13,10 @@ import { mountExtensionUI, renderPanel } from './ui.js';
 
 const MODULE_NAME = 'st_key_rotator';
 const SHARED_USAGE_STORAGE_KEY = 'st_key_rotator_shared_usage_v1';
+const ROTATION_SCOPE = Symbol.for('st-key-rotator.request-scope');
+const ROTATION_FETCH = Symbol.for('st-key-rotator.fetch-with-transport');
+const LOCAL_REPLAY = Symbol.for('bg-gen.cached-replay');
+const GENERATION_PATHS = new Set(['/api/backends/chat-completions/generate', '/api/backends/text-completions/generate']);
 const PLUGIN_BASE = '/api/plugins/st-key-rotator';
 let pluginAvailable = null; // null = unknown, true/false cached after check (re-checked on errors)
 let fetchPatched = false;
@@ -121,7 +125,6 @@ export function getActiveSourceAndModel(parsedBody = null) {
     return { source, model, secretKey: providerKeyId };
 }
 
-const activeKeyCache = new Map();
 const vaultIdCache = new Map();
 
 function buildJsonHeaders(ctx) {
@@ -133,17 +136,11 @@ function buildJsonHeaders(ctx) {
 }
 
 async function readVaultEntries(ctx, targetKeyId) {
-    try {
-        const res = await originalFetchRef(['/api', 'secrets', 'read'].join('/'), {
-            method: 'POST',
-            headers: buildJsonHeaders(ctx),
-        });
-        if (!res.ok) return null;
-        const data = await res.json();
-        return Array.isArray(data?.[targetKeyId]) ? data[targetKeyId] : null;
-    } catch {
-        return null;
-    }
+    const res = await originalFetchRef('/api/secrets/read', { method: 'POST', headers: buildJsonHeaders(ctx) });
+    if (!res.ok) throw new Error(`读取 SillyTavern 密钥库失败 (HTTP ${res.status})`);
+    const data = await res.json();
+    return data[targetKeyId] ?? [];
+
 }
 
 async function viewVaultEntries(ctx, targetKeyId) {
@@ -175,63 +172,30 @@ async function rotateVaultEntry(ctx, targetKeyId, entryId) {
 
 export async function applySecretKey(targetKeyId, valueToApply) {
     if (!targetKeyId) return;
-    if (activeKeyCache.get(targetKeyId) === valueToApply) {
-        return;
-    }
-
     const ctx = getContextSafe();
     const fp = getKeyFingerprint(valueToApply);
     const cacheKey = `${targetKeyId}:${fp}`;
-    let appliedViaRotate = false;
+    const entries = await readVaultEntries(ctx, targetKeyId);
+    let matched = entries.find(entry => entry && (entry.label === fp || entry.id === vaultIdCache.get(cacheKey)));
+    if (!matched) {
+        const rawEntries = await viewVaultEntries(ctx, targetKeyId);
+        matched = rawEntries?.find(entry => entry && entry.value === valueToApply);
+    }
 
-    try {
-        const entries = await readVaultEntries(ctx, targetKeyId);
-        if (entries) {
-            let matched = entries.find(
-                e => e && (e.label === fp || e.id === vaultIdCache.get(cacheKey)),
-            );
-
-            if (!matched) {
-                const rawEntries = await viewVaultEntries(ctx, targetKeyId);
-                if (rawEntries) {
-                    matched = rawEntries.find(e => e && e.value === valueToApply);
-                }
-            }
-
-            if (matched && matched.id) {
-                vaultIdCache.set(cacheKey, matched.id);
-                if (matched.active) {
-                    appliedViaRotate = true;
-                } else {
-                    appliedViaRotate = await rotateVaultEntry(ctx, targetKeyId, matched.id);
-                }
-            }
-        }
-
-        if (!appliedViaRotate) {
-            const headers = buildJsonHeaders(ctx);
-            const writeRes = await originalFetchRef(['/api', 'secrets', 'write'].join('/'), {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({ key: targetKeyId, value: valueToApply, label: fp }),
-            });
-            if (writeRes.ok) {
-                const updatedEntries = await readVaultEntries(ctx, targetKeyId);
-                const created = updatedEntries?.find(e => e && (e.label === fp || e.active));
-                if (created?.id) {
-                    vaultIdCache.set(cacheKey, created.id);
-                }
-            } else {
-                const writeFn = ctx?.['write' + 'Secret'];
-                if (typeof writeFn === 'function') {
-                    await writeFn(targetKeyId, valueToApply);
-                }
-            }
-        }
-
-        activeKeyCache.set(targetKeyId, valueToApply);
-    } catch (err) {
-        console.error('[STKeyRotator] Failed to update active credential:', err);
+    if (matched?.id) {
+        vaultIdCache.set(cacheKey, matched.id);
+        if (!matched.active && !await rotateVaultEntry(ctx, targetKeyId, matched.id)) throw new Error('SillyTavern 拒绝切换密钥');
+    } else {
+        const writeRes = await originalFetchRef('/api/secrets/write', {
+            method: 'POST',
+            headers: buildJsonHeaders(ctx),
+            body: JSON.stringify({ key: targetKeyId, value: valueToApply, label: fp }),
+        });
+        if (!writeRes.ok) throw new Error(`写入 SillyTavern 密钥失败 (HTTP ${writeRes.status})`);
+        const updatedEntries = await readVaultEntries(ctx, targetKeyId);
+        const created = updatedEntries?.find(entry => entry?.active && entry.label === fp);
+        if (!created?.id) throw new Error('SillyTavern 未返回新启用的密钥条目');
+        vaultIdCache.set(cacheKey, created.id);
     }
 
     const inputEl = document.getElementById(targetKeyId);
@@ -395,14 +359,12 @@ export async function syncCurrentProfileActiveKey() {
     }
 }
 
-function isGenerationRequest(url, init) {
-    if (!url || typeof url !== 'string') return false;
-    const method = (init?.method || 'GET').toUpperCase();
-    if (method !== 'POST') return false;
-    return (
-        url.includes('/api/backends/chat-completions/generate') ||
-        url.includes('/api/backends/text-completions/generate')
-    );
+function isGenerationRequest(input, init) {
+    const raw = typeof input === 'string' || input instanceof URL ? input : input?.url;
+    if (!raw || !URL.canParse(raw, location.href)) return false;
+    const url = new URL(raw, location.href);
+    const method = String(init?.method ?? 'GET').toUpperCase();
+    return url.origin === location.origin && method === 'POST' && GENERATION_PATHS.has(url.pathname);
 }
 
 function installFetchInterceptor() {
@@ -410,12 +372,13 @@ function installFetchInterceptor() {
     fetchPatched = true;
     originalFetchRef = globalThis.fetch.bind(globalThis);
 
-    globalThis.fetch = async function stKeyRotatorFetch(input, init) {
-        const url = typeof input === 'string' ? input : input?.url || '';
-        if (!isGenerationRequest(url, init)) {
-            return originalFetchRef(input, init);
+    async function fetchWithRotation(input, init, transport = originalFetchRef) {
+        if (init?.signal?.[LOCAL_REPLAY] || init?.[ROTATION_SCOPE] || !isGenerationRequest(input, init)) {
+            return transport(input, init);
         }
 
+        // The scope lives only in RequestInit and is shared by every attempt.
+        const requestInit = { ...init, [ROTATION_SCOPE]: {} };
         let parsedBody = null;
         if (typeof init?.body === 'string') {
             try {
@@ -425,6 +388,10 @@ function installFetchInterceptor() {
             }
         }
 
+        const { model, secretKey: providerKeyId } = getActiveSourceAndModel(parsedBody);
+        const { id: profileId } = getCurrentProfileInfo();
+        const root = getRootSettings();
+        const profile = ensureProfileSettings(root, profileId);
         const refreshUI = () => {
             renderPanel({
                 getRootSettings,
@@ -437,24 +404,18 @@ function installFetchInterceptor() {
             });
         };
 
-        return executeWithKeyRotation({
-            originalFetch: originalFetchRef,
+        const rotate = () => executeWithKeyRotation({
+            originalFetch: transport,
             input,
-            init,
-            getProfileContext: () => {
-                const root = getRootSettings();
-                const { id: profileId } = getCurrentProfileInfo();
-                const profile = ensureProfileSettings(root, profileId);
-                const { model, secretKey: providerKeyId } = getActiveSourceAndModel(parsedBody);
-                return {
-                    enabled: profile.enabled,
-                    profile,
-                    usageStore: root.usage,
-                    secretKey: providerKeyId,
-                    model,
-                    save: saveSettings,
-                };
-            },
+            init: requestInit,
+            getProfileContext: () => ({
+                enabled: profile.enabled,
+                profile,
+                usageStore: root.usage,
+                secretKey: providerKeyId,
+                model,
+                save: saveSettings,
+            }),
             applySecretKey,
             reloadUsageStore: () => reloadSharedUsage(),
             commitUsageIncrement: (apiKey, modelKey, ts) => commitSharedUsageIncrement(apiKey, modelKey, ts),
@@ -474,7 +435,14 @@ function installFetchInterceptor() {
             },
             onStatusUpdate: refreshUI,
         });
-    };
+        if (providerKeyId && profile.enabled && profile.keys.length && navigator.locks) {
+            return navigator.locks.request(`st-key-rotator:${providerKeyId}`, { signal: init?.signal }, rotate);
+        }
+        return rotate();
+    }
+
+    fetchWithRotation[ROTATION_FETCH] = fetchWithRotation;
+    globalThis.fetch = fetchWithRotation;
 }
 
 function bindEvents() {
