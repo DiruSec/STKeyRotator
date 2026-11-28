@@ -1,0 +1,6 @@
+{
+    "name": "st-key-rotator",
+    "version": "1.0.0",
+    "type": "module",
+    "main": "server/index.js"
+}

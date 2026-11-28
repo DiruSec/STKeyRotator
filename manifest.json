@@ -3,8 +3,8 @@
     "loading_order": 100,
     "requires": [],
     "optional": [],
-    "js": "index.js",
-    "css": "style.css",
+    "js": "client/index.js",
+    "css": "client/style.css",
     "author": "STKeyRotator",
     "version": "1.0.0",
     "auto_update": false

@@ -11,7 +11,7 @@ import {
     selectNextKey,
     ensureProfileSettings,
     executeWithKeyRotation,
-} from './core.js';
+} from './client/core.js';
 
 test('Quota cycle resets daily at 16:00 GMT+8 (08:00 UTC)', () => {
     // 2026-11-29 15:59:59 GMT+8 === 2026-11-29 07:59:59 UTC
@@ -292,4 +292,56 @@ merge_models:
     recordSuccessUsage(root.usage, 'k1', 'gemini-2.5-flash', nowMs, profile.parsedQuotaConfig);
     assert.equal(getUsageCount(root.usage, 'k1', 'gemini-2.5-flash', nowMs, profile.parsedQuotaConfig), 2);
     assert.equal(getEffectiveQuota(profile.parsedQuotaConfig, 'k1', 'gemini-2.5-flash-preview'), 3);
+});
+
+test('reloadUsageStore re-reads fresh cross-user usage before selecting a key', async () => {
+    const nowMs = Date.UTC(2026, 10, 29, 9, 0, 0);
+    // Simulate shared server/cross-user store
+    const sharedServerStore = {
+        cycleKey: '2026-11-29',
+        counts: { k1: { 'gemini-2.5-flash': 1 } }, // Another user already used k1 once!
+    };
+
+    const userBRoot = {};
+    const userBProfile = ensureProfileSettings(userBRoot, 'prof-shared');
+    userBProfile.keys = ['k1', 'k2'];
+    userBProfile.currentKeyIndex = 0;
+    userBProfile.rotationMode = 'on-error-or-quota';
+    userBProfile.parsedQuotaConfig = parseQuotaConfig(`
+models:
+  gemini-2.5-flash: 1
+`).config;
+
+    // User B's local stale usageStore thinks k1 has 0 usage,
+    // but reloadUsageStore fetches the fresh sharedServerStore before key selection!
+    let activeSecret = '';
+    const calls = [];
+    const res = await executeWithKeyRotation({
+        originalFetch: async () => {
+            calls.push(activeSecret);
+            return new Response('ok', { status: 200 });
+        },
+        input: '/api/backends/chat-completions/generate',
+        init: { method: 'POST', body: '{}' },
+        getProfileContext: () => ({
+            enabled: true,
+            profile: userBProfile,
+            usageStore: userBRoot.usage,
+            secretKey: 'api_key_makersuite',
+            model: 'gemini-2.5-flash',
+            save: () => {},
+        }),
+        applySecretKey: async (_sk, key) => { activeSecret = key; },
+        reloadUsageStore: async () => JSON.parse(JSON.stringify(sharedServerStore)),
+        commitUsageIncrement: async (apiKey, modelKey) => {
+            sharedServerStore.counts[apiKey] = sharedServerStore.counts[apiKey] || {};
+            sharedServerStore.counts[apiKey][modelKey] = (sharedServerStore.counts[apiKey][modelKey] || 0) + 1;
+        },
+        now: () => nowMs,
+    });
+
+    assert.equal(res.status, 200);
+    // Must skip k1 (exhausted by User A) and use k2!
+    assert.deepEqual(calls, ['k2']);
+    assert.equal(sharedServerStore.counts.k2['gemini-2.5-flash'], 1);
 });

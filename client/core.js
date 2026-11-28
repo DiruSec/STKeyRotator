@@ -632,6 +632,8 @@ export async function executeWithKeyRotation({
     init,
     getProfileContext,
     applySecretKey,
+    reloadUsageStore,
+    commitUsageIncrement,
     onAllQuotaExhausted,
     onRetryNotification,
     onStatusUpdate,
@@ -671,12 +673,20 @@ export async function executeWithKeyRotation({
         }
 
         if (attempt === 0 || shouldRotateNext || !currentKey) {
+            let activeUsageStore = usageStore;
+            if (typeof reloadUsageStore === 'function') {
+                const reloaded = await reloadUsageStore();
+                if (reloaded && typeof reloaded === 'object') {
+                    activeUsageStore = reloaded;
+                }
+            }
+
             const selection = selectNextKey({
                 keys: profile.keys,
                 currentIndex: profile.currentKeyIndex,
                 strategy: attempt === 0 ? profile.rotationMode : 'round-robin',
                 forceAdvance: attempt > 0 && shouldRotateNext,
-                usageStore,
+                usageStore: activeUsageStore,
                 config,
                 model,
                 excludeKeys: triedKeys,
@@ -737,7 +747,12 @@ export async function executeWithKeyRotation({
         lastResponse = response;
 
         if (response.status >= 200 && response.status < 300) {
-            recordSuccessUsage(usageStore, currentKey, model, now(), config);
+            const modelKey = resolveUsageModelKey(config, model);
+            if (typeof commitUsageIncrement === 'function') {
+                await commitUsageIncrement(currentKey, modelKey, now());
+            } else {
+                recordSuccessUsage(usageStore, currentKey, model, now(), config);
+            }
             if (typeof save === 'function') {
                 save();
             }

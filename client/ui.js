@@ -36,6 +36,7 @@ export function renderPanel(deps) {
         getActiveSourceAndModel,
         applySecretKey,
         syncCurrentProfileActiveKey,
+        resetSharedUsage,
         saveSettings,
     } = deps;
 
@@ -392,8 +393,12 @@ export function renderPanel(deps) {
     const resetUsageBtn = document.createElement('div');
     resetUsageBtn.className = 'menu_button menu_button_icon';
     resetUsageBtn.textContent = '清空当前计数';
-    resetUsageBtn.addEventListener('click', () => {
-        root.usage = { cycleKey: getQuotaCycleKey(), counts: {} };
+    resetUsageBtn.addEventListener('click', async () => {
+        if (typeof resetSharedUsage === 'function') {
+            await resetSharedUsage();
+        } else {
+            root.usage = { cycleKey: getQuotaCycleKey(), counts: {} };
+        }
         saveSettings();
         renderPanel(deps);
         globalThis.toastr?.info?.('已清空今日请求计数', 'ST Key Rotator');

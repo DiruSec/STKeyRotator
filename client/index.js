@@ -5,11 +5,16 @@ import {
     executeWithKeyRotation,
     getKeyFingerprint,
     getQuotaCycleKey,
+    recordSuccessUsage,
     selectNextKey,
+    syncUsageCycle,
 } from './core.js';
 import { mountExtensionUI, renderPanel } from './ui.js';
 
 const MODULE_NAME = 'st_key_rotator';
+const SHARED_USAGE_STORAGE_KEY = 'st_key_rotator_shared_usage_v1';
+const PLUGIN_BASE = '/api/plugins/st-key-rotator';
+let pluginAvailable = null; // null = unknown, true/false cached after check (re-checked on errors)
 let fetchPatched = false;
 let originalFetchRef = globalThis.fetch.bind(globalThis);
 let activeRetryToast = null;
@@ -235,8 +240,137 @@ export async function applySecretKey(targetKeyId, valueToApply) {
     }
 }
 
+function readLocalSharedUsage(nowMs = Date.now()) {
+    try {
+        const raw = globalThis.localStorage?.getItem(SHARED_USAGE_STORAGE_KEY);
+        if (raw) {
+            return syncUsageCycle(JSON.parse(raw), nowMs);
+        }
+    } catch {
+        // ignore storage errors
+    }
+    return { cycleKey: getQuotaCycleKey(nowMs), counts: {} };
+}
+
+function writeLocalSharedUsage(store) {
+    try {
+        globalThis.localStorage?.setItem(SHARED_USAGE_STORAGE_KEY, JSON.stringify(store));
+    } catch {
+        // ignore storage errors
+    }
+}
+
+export async function reloadSharedUsage(nowMs = Date.now()) {
+    const root = getRootSettings();
+    const ctx = getContextSafe();
+
+    if (pluginAvailable !== false) {
+        try {
+            const res = await originalFetchRef(`${PLUGIN_BASE}/usage`, {
+                method: 'GET',
+                headers: buildJsonHeaders(ctx),
+                cache: 'no-store',
+            });
+            if (res.ok) {
+                pluginAvailable = true;
+                const serverStore = syncUsageCycle(await res.json(), nowMs);
+                root.usage = serverStore;
+                writeLocalSharedUsage(serverStore);
+                return serverStore;
+            }
+            if (res.status === 404) {
+                pluginAvailable = false;
+            }
+        } catch {
+            // network/plugin unavailable, fall back to localStorage
+        }
+    }
+
+    const localStore = readLocalSharedUsage(nowMs);
+    const localSynced = syncUsageCycle(localStore, nowMs);
+    const rootSynced = syncUsageCycle(root.usage, nowMs);
+
+    // Merge counts taking the max per (key, model) within the same cycle
+    const mergedCounts = { ...rootSynced.counts };
+    for (const [k, modelsMap] of Object.entries(localSynced.counts || {})) {
+        if (!mergedCounts[k]) mergedCounts[k] = {};
+        for (const [m, cnt] of Object.entries(modelsMap || {})) {
+            mergedCounts[k][m] = Math.max(mergedCounts[k][m] || 0, Number(cnt) || 0);
+        }
+    }
+    const merged = { cycleKey: localSynced.cycleKey, counts: mergedCounts };
+    root.usage = merged;
+    writeLocalSharedUsage(merged);
+    return merged;
+}
+
+export async function commitSharedUsageIncrement(apiKey, modelKey, nowMs = Date.now()) {
+    const root = getRootSettings();
+    const ctx = getContextSafe();
+
+    if (pluginAvailable !== false) {
+        try {
+            const res = await originalFetchRef(`${PLUGIN_BASE}/usage/increment`, {
+                method: 'POST',
+                headers: buildJsonHeaders(ctx),
+                body: JSON.stringify({ apiKey, modelKey, nowMs }),
+            });
+            if (res.ok) {
+                pluginAvailable = true;
+                const updated = syncUsageCycle(await res.json(), nowMs);
+                root.usage = updated;
+                writeLocalSharedUsage(updated);
+                return updated;
+            }
+            if (res.status === 404) {
+                pluginAvailable = false;
+            }
+        } catch {
+            // fallback below
+        }
+    }
+
+    const latest = await reloadSharedUsage(nowMs);
+    recordSuccessUsage(latest, apiKey, modelKey, nowMs, null);
+    root.usage = latest;
+    writeLocalSharedUsage(latest);
+    return latest;
+}
+
+export async function resetSharedUsage() {
+    const root = getRootSettings();
+    const ctx = getContextSafe();
+
+    if (pluginAvailable !== false) {
+        try {
+            const res = await originalFetchRef(`${PLUGIN_BASE}/usage/reset`, {
+                method: 'POST',
+                headers: buildJsonHeaders(ctx),
+            });
+            if (res.ok) {
+                pluginAvailable = true;
+                const resetStore = syncUsageCycle(await res.json());
+                root.usage = resetStore;
+                writeLocalSharedUsage(resetStore);
+                return resetStore;
+            }
+            if (res.status === 404) {
+                pluginAvailable = false;
+            }
+        } catch {
+            // fallback below
+        }
+    }
+
+    const empty = { cycleKey: getQuotaCycleKey(), counts: {} };
+    root.usage = empty;
+    writeLocalSharedUsage(empty);
+    return empty;
+}
+
 export async function syncCurrentProfileActiveKey() {
     const root = getRootSettings();
+    await reloadSharedUsage();
     const { id: profileId } = getCurrentProfileInfo();
     const profile = ensureProfileSettings(root, profileId);
     const { model, secretKey: providerKeyId } = getActiveSourceAndModel();
@@ -298,6 +432,7 @@ function installFetchInterceptor() {
                 getActiveSourceAndModel,
                 applySecretKey,
                 syncCurrentProfileActiveKey,
+                resetSharedUsage,
                 saveSettings,
             });
         };
@@ -321,6 +456,8 @@ function installFetchInterceptor() {
                 };
             },
             applySecretKey,
+            reloadUsageStore: () => reloadSharedUsage(),
+            commitUsageIncrement: (apiKey, modelKey, ts) => commitSharedUsageIncrement(apiKey, modelKey, ts),
             onAllQuotaExhausted: (model) => {
                 globalThis.toastr?.warning?.(
                     `当前 Profile 下所有 API Key 对模型 "${model || 'default'}" 的今日 Quota 已用尽 (16:00 GMT+8 重置)。`,
@@ -354,6 +491,7 @@ function bindEvents() {
             getActiveSourceAndModel,
             applySecretKey,
             syncCurrentProfileActiveKey,
+            resetSharedUsage,
             saveSettings,
         });
     };
@@ -381,6 +519,7 @@ jQuery(async () => {
         getActiveSourceAndModel,
         applySecretKey,
         syncCurrentProfileActiveKey,
+        resetSharedUsage,
         saveSettings,
     };
     installFetchInterceptor();
