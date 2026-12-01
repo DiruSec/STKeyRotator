@@ -12,6 +12,7 @@ import {
     summarizeConfiguredModelsQuota,
     syncUsageCycle,
 } from './core.js';
+import { getGeminiMinuteLimits } from './gemini-quota.js';
 
 const PANEL_ID = 'st-key-rotator-drawer';
 const revealedKeys = new Set();
@@ -195,6 +196,17 @@ export function renderPanel(deps) {
     addRow.appendChild(keyInput);
     addRow.appendChild(addBtn);
     keysSec.appendChild(addRow);
+
+    if (source === 'makersuite' || source === 'google') {
+        const { rpm, tpm } = getGeminiMinuteLimits(config, model);
+        if (rpm || tpm) {
+            const limits = [rpm ? `${rpm} RPM` : '', tpm ? `${tpm} TPM` : ''].filter(Boolean).join(' · ');
+            const minuteHint = document.createElement('div');
+            minuteHint.className = 'st-kr-hint';
+            minuteHint.textContent = `每把 Key 的 60 秒上限（${model || '当前模型'}） ${limits}`;
+            keysSec.appendChild(minuteHint);
+        }
+    }
 
     const listEl = document.createElement('div');
     listEl.className = 'st-kr-key-list';
@@ -401,7 +413,7 @@ export function renderPanel(deps) {
     quotaHeader.className = 'st-kr-row-between';
     const quotaTitle = document.createElement('div');
     quotaTitle.className = 'st-kr-section-title';
-    quotaTitle.textContent = 'Quota 配置 (JSON 或 YAML，每日 16:00 GMT+8 重置)';
+    quotaTitle.textContent = 'Quota 配置 (JSON 或 YAML)';
     quotaHeader.appendChild(quotaTitle);
     quotaSec.appendChild(quotaHeader);
 

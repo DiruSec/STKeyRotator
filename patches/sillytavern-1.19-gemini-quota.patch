@@ -1,0 +1,40 @@
+--- a/src/endpoints/backends/chat-completions.js
++++ b/src/endpoints/backends/chat-completions.js
+@@ -69,6 +69,8 @@
+ import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../google.js';
+ import { getCookieSecret } from '../../users.js';
+ import { fetchGoogleModels, GoogleModelsHttpError } from './google-models.js';
++import { fetchGeminiWithQuota } from '../../../plugins/STKeyRotator/server/gemini-quota.js';
++import { GEMINI_LIMITS_HEADER } from '../../../plugins/STKeyRotator/client/gemini-quota.js';
+ function reportUpstreamStatus(upstream, response) {
+     if (!upstream.ok && !response.headersSent) response.set('X-ST-Upstream-Status', String(upstream.status));
+ }
+@@ -744,12 +746,14 @@
+             url = `${apiUrl.toString().replace(/\/$/, '')}/${apiVersion}/models/${model}:${responseType}?key=${apiKey}${stream ? '&alt=sse' : ''}`;
+         }
+
+-        const generateResponse = await fetch(url, {
+-            body: JSON.stringify(body),
+-            method: 'POST',
+-            headers: headers,
+-            signal: controller.signal,
++        const limitsHeader = request.get(GEMINI_LIMITS_HEADER);
++        if (limitsHeader !== undefined && (useVertexAi || request.body.reverse_proxy)) {
++            return response.status(400).json({ error: { message: 'Gemini minute limits require the direct Gemini Developer API.' } });
++        }
++        const generateResponse = await fetchGeminiWithQuota({
++            limitsHeader, apiKey, model, url, body, headers, signal: controller.signal, response, fetch,
+         });
++        if (!generateResponse) return;
+
+         if (stream) {
+             try {
+@@ -2264,6 +2268,8 @@
+     }
+ });
+
++router.get('/st-key-rotator-quota', (_request, response) => response.sendStatus(204));
++
+ router.post('/generate', async function (request, response) {
+     try {
+         if (!request.body) return response.status(400).send({ error: true });

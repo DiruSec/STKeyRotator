@@ -10,7 +10,7 @@ SillyTavern API Key 自动轮转、HTTP 状态码分级重试、模型独立/合
 2. **列表管理 API Key**
    - 支持单条或批量（逗号/分号/换行分隔）添加 Key，支持显示/隐藏掩码、手动选用与删除。
 3. **HTTP 状态码分级重试与提示**
-   - **4xx 轮转重试**（默认 `429, 401, 403`）：自动切换到下一个未达上限的 Key 并重发请求，弹出 `toastr` 提示（`429` 提示「模型/密钥用量已达上限」），且自动替换上一条重试提示避免刷屏。
+   - **4xx 轮转重试**（默认 `429, 401, 403`）：自动切换 Key 并重发请求。Gemini 429 按 Google 的结构化配额字段提示 TPM、RPM 或 RPD，通用 429 仍提示用量达到上限。
    - **5xx 原 Key 重试**（默认 `500, 502, 503, 504`）：不切换 API Key，仅按间隔用当前 Key 原地重试（`503` 提示「API 服务负载高」）。
 4. **HTTP 2xx 计数、独立/合并 Quota（每日 16:00 GMT+8 重置）**
    - 仅收到 **HTTP 2xx** 响应时计入次数。
@@ -19,6 +19,8 @@ SillyTavern API Key 自动轮转、HTTP 状态码分级重试、模型独立/合
 5. **跨用户用量共享与并发防冲突**
    - 每次请求选 Key 前都会重新读取最新用量数据，防止多用户并发超额。
    - 内置服务端插件（`server/index.js`）支持跨设备/全用户持久化；未安装服务端插件时自动降级为同浏览器 `localStorage` 跨用户共享。
+6. **Gemini 滑动 TPM / RPM**
+   - 直连 Gemini Developer API 时，按模型配置上限，每把 Key 在 SillyTavern 服务端独立维护 60 秒窗口，跨用户和浏览器共享。开启 TPM 时，先用 Gemini `countTokens` 对最终输入计数。窗口用量随事件过期，SillyTavern 重启会重新开始统计。
 
 ## BackgroundGen 兼容性
 
@@ -57,7 +59,7 @@ STKeyRotator/
    ```
 3. 重启 SillyTavern 服务端，共享用量将持久化保存在 `data/st-key-rotator-usage.json`。
 
-> 注意：客户端与服务端分别以两份 Git Checkout 安装，更新时请同步更新两端版本；`server/` 目录仅包含无状态接口与共享计数读写，不包含任何密钥或私有配置。
+> 客户端与服务端分别以两份 Git Checkout 安装，更新时请同步更新两端版本。
 
 ## Quota 配置示例 (YAML / JSON)
 
@@ -89,8 +91,31 @@ keys:
     default: 20
 ```
 
+### Gemini 分钟限额
+
+在 SillyTavern 1.19 的源码或部署覆盖文件中应用 [Gemini 接入补丁](patches/sillytavern-1.19-gemini-quota.patch)，确认扩展的服务端副本位于 SillyTavern 根目录下的 `plugins/STKeyRotator`，再重启 SillyTavern。Docker 部署应将补丁应用到容器使用的 `src/endpoints/backends/chat-completions.js` 覆盖文件。启用分钟限额后，客户端在生成前检查接入是否可用。
+
+在对应 Connection Profile 的 Quota 编辑器里加入以下配置。RPM 和 TPM 均按模型配置。同一模型的所有 Key 使用相同上限，各自维护 60 秒滑动用量。未配置的字段继承 `minute_limits.default`，设为 `0` 可关闭该项。示例里的 RPM 请按 Google AI Studio 中该项目和模型的额度填写。
+
+```yaml
+minute_limits:
+  default:
+    rpm: 0
+    tpm: 0
+  models:
+    gemini-4-hydrogen:
+      rpm: 5
+      tpm: 250000
+```
+
+同一 Key 和模型在各 Profile 中共用已记录的用量，建议使用相同限额。Google 按项目计配额，同一项目的多个 Key 共享 Google 的实际额度。窗口只包含经过此接入且启用了分钟限额的请求，TPM 只计启用了 TPM 时取得的输入 token。仅配置 RPM 时不会调用 `countTokens`。
+
+滑动用量按收到 Gemini 响应头的时点入账。流式请求在流开始时计入，无需等待流结束。只有 HTTP 2xx 或「记入 Quota」中配置的状态码（YAML 的 `count_error_status_codes`）计入 RPM 和 TPM。并发中的请求先临时预留配额，响应返回后释放预留。
+
+当前 Key 的 60 秒窗口剩余额度不足时，扩展直接跳过该 Key。若单次输入本身超过模型 TPM 上限，SillyTavern 只调用 `countTokens`，随后立即返回 HTTP 413，并在错误中显示输入 token 数和模型上限。该错误会停止轮转。本地拦截不会消耗生成重试次数或每日计数。收到 Google 的 TPM 或 RPM 429 及重试时间时，所选 Key 和模型进入冷却。RPD 429 按每日配额类型提示。若所有可尝试的 Key 都在限流，调用方会收到最后一次 429 及该响应提供的 `Retry-After`。
+
 ## 运行测试
 
 ```bash
-node --test core.test.mjs
+node --test core.test.mjs gemini-quota.test.mjs
 ```

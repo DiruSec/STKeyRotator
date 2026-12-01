@@ -1,5 +1,7 @@
 // Core pure logic for ST Key Rotator (Browser & Node.js compatible)
 
+import { countsTowardsQuota, GENERATION_SKIPPED_HEADER, INPUT_EXCEEDS_TPM, parseMinuteLimits, readGeminiQuotaKinds } from './gemini-quota.js';
+
 export const DEFAULT_ROTATE_STATUS_CODES = [429, 401, 403];
 export const DEFAULT_SAME_KEY_RETRY_STATUS_CODES = [500, 502, 503, 504];
 export const DEFAULT_MAX_RETRIES = 3;
@@ -255,6 +257,13 @@ export function parseQuotaConfig(rawText) {
         keys: {},
         merge_models: {},
     };
+    if (parsed.minute_limits !== undefined) {
+        try {
+            normalized.minute_limits = parseMinuteLimits(parsed.minute_limits);
+        } catch (error) {
+            return { ok: false, error: error.message };
+        }
+    }
 
     const mergeRaw = parsed.merge_models ?? parsed.mergeModels ?? parsed.model_groups;
     if (mergeRaw && typeof mergeRaw === 'object' && !Array.isArray(mergeRaw)) {
@@ -596,6 +605,12 @@ export function createDefaultProfileSettings() {
             'keys:',
             '  # "your-api-key":',
             '  #   gemini-2.5-pro: 100',
+            '# Gemini rolling 60-second limits (0 means disabled)',
+            '# minute_limits:',
+            '#   models:',
+            '#     your-gemini-model:',
+            '#       rpm: 0',
+            '#       tpm: 0',
         ].join('\n'),
         parsedQuotaConfig: {
             default_quota: 0,
@@ -696,6 +711,11 @@ export function getKeyFingerprint(key) {
     return `stkr_${hex}_${tail}`;
 }
 
+export function getQuotaCountErrorCodes(profile) {
+    const configured = profile.parsedQuotaConfig?.count_error_status_codes;
+    return Array.isArray(configured) ? configured : (profile.countErrorStatusCodes || []);
+}
+
 /**
  * Executes a fetch with automatic key rotation, quota enforcement, HTTP 2xx usage counting,
  * and automatic retry on configured HTTP status codes.
@@ -704,7 +724,8 @@ export function getKeyFingerprint(key) {
  * @param {RequestInfo|URL} options.input
  * @param {RequestInit} [options.init]
  * @param {Function} options.getProfileContext - returns { enabled, profile, usageStore, secretKey, model, save }
- * @param {Function} options.applySecretKey - async (secretKey, apiKey) => void
+ * @param {Function} options.applySecretKey - async (secretKey, apiKey) => vault entry ID
+ * @param {Function} [options.prepareRequest] - (init, apiKey, vaultId) => RequestInit
  * @param {Function} [options.onAllQuotaExhausted] - (model) => void
  * @param {Function} [options.onStatusUpdate] - () => void
  * @param {Function} [options.sleep] - async (ms) => void
@@ -717,10 +738,12 @@ export async function executeWithKeyRotation({
     init,
     getProfileContext,
     applySecretKey,
+    prepareRequest,
     reloadUsageStore,
     commitUsageIncrement,
     onAllQuotaExhausted,
     onRetryNotification,
+    onGeminiQuotaExhausted,
     onStatusUpdate,
     sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms)),
     now = () => Date.now(),
@@ -742,11 +765,7 @@ export async function executeWithKeyRotation({
             ? config.same_key_retry_status_codes
             : (profile.sameKeyRetryStatusCodes || DEFAULT_SAME_KEY_RETRY_STATUS_CODES),
     );
-    const countErrorCodes = new Set(
-        Array.isArray(config.count_error_status_codes)
-            ? config.count_error_status_codes
-            : (profile.countErrorStatusCodes || []),
-    );
+    const countErrorCodes = getQuotaCountErrorCodes(profile);
     const maxRetries = typeof config.max_retries === 'number' ? config.max_retries : (profile.maxRetries ?? DEFAULT_MAX_RETRIES);
     const retryDelayMs = typeof config.retry_delay_ms === 'number' ? config.retry_delay_ms : (profile.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
 
@@ -754,15 +773,17 @@ export async function executeWithKeyRotation({
     let lastResponse = null;
     let shouldRotateNext = false;
     let lastRotateStatusCode = null;
+    let quotaKinds = [];
     let rotateRetryCount = 0;
     let currentKey = null;
+    let attempt = 0;
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    for (;;) {
         if (init?.signal?.aborted) {
             throw new DOMException('Aborted', 'AbortError');
         }
 
-        if (attempt === 0 || shouldRotateNext || !currentKey) {
+        if (!currentKey || shouldRotateNext) {
             let activeUsageStore = usageStore;
             if (typeof reloadUsageStore === 'function') {
                 const reloaded = await reloadUsageStore();
@@ -774,8 +795,8 @@ export async function executeWithKeyRotation({
             const selection = selectNextKey({
                 keys: profile.keys,
                 currentIndex: profile.currentKeyIndex,
-                strategy: attempt === 0 ? profile.rotationMode : 'round-robin',
-                forceAdvance: attempt > 0 && shouldRotateNext,
+                strategy: lastResponse ? 'round-robin' : profile.rotationMode,
+                forceAdvance: shouldRotateNext,
                 usageStore: activeUsageStore,
                 config,
                 model,
@@ -784,7 +805,7 @@ export async function executeWithKeyRotation({
             });
 
             if (!selection) {
-                if (attempt === 0) {
+                if (!lastResponse) {
                     if (typeof onAllQuotaExhausted === 'function') {
                         onAllQuotaExhausted(model);
                     }
@@ -802,18 +823,19 @@ export async function executeWithKeyRotation({
                         },
                     );
                 }
-                // No more untried keys left during retry loop; return last response
+                if (quotaKinds.length) onGeminiQuotaExhausted?.(quotaKinds, lastResponse);
                 return lastResponse;
             }
 
             currentKey = selection.key;
             profile.currentKeyIndex = selection.index;
 
-            if (attempt > 0 && shouldRotateNext && typeof onRetryNotification === 'function') {
+            if (shouldRotateNext && typeof onRetryNotification === 'function') {
                 rotateRetryCount += 1;
                 onRetryNotification({
                     type: 'rotate',
                     statusCode: lastRotateStatusCode,
+                    ...(quotaKinds.length ? { quotaKinds } : {}),
                     attempt,
                     maxRetries,
                     keyRetryIndex: rotateRetryCount,
@@ -830,27 +852,33 @@ export async function executeWithKeyRotation({
             }
         }
 
-        if (secretKey && typeof applySecretKey === 'function') {
-            await applySecretKey(secretKey, currentKey);
-        }
+        const vaultId = secretKey && typeof applySecretKey === 'function'
+            ? await applySecretKey(secretKey, currentKey)
+            : undefined;
+        const attemptInit = prepareRequest ? prepareRequest(init, currentKey, vaultId) : init;
         init?.signal?.throwIfAborted();
         // Keep the original error body available when no usable key remains.
         if (lastResponse) await lastResponse.body?.cancel();
-        const response = await originalFetch(input, init);
+        const response = await originalFetch(input, attemptInit);
+        const receivedAt = now();
         lastResponse = response;
         const upstream = Number(response.headers.get('X-ST-Upstream-Status'));
         const status = Number.isInteger(upstream) && upstream >= 400 && upstream <= 599 ? upstream : response.status;
+        quotaKinds = status === 429 && secretKey === SOURCE_TO_SECRET_KEY.google
+            ? await readGeminiQuotaKinds(response)
+            : [];
 
-        const shouldCountUsage =
-            (status >= 200 && status < 300) ||
-            countErrorCodes.has(status);
+        const skippedReason = response.headers.get(GENERATION_SKIPPED_HEADER);
+        if (skippedReason === INPUT_EXCEEDS_TPM) return response;
+        const generationSkipped = skippedReason !== null;
+        const shouldCountUsage = !generationSkipped && countsTowardsQuota(status, countErrorCodes);
 
         if (shouldCountUsage) {
             const modelKey = resolveUsageModelKey(config, model);
             if (typeof commitUsageIncrement === 'function') {
-                await commitUsageIncrement(currentKey, modelKey, now());
+                await commitUsageIncrement(currentKey, modelKey, receivedAt);
             } else {
-                recordSuccessUsage(usageStore, currentKey, model, now(), config);
+                recordSuccessUsage(usageStore, currentKey, model, receivedAt, config);
             }
             if (typeof save === 'function') {
                 save();
@@ -864,10 +892,12 @@ export async function executeWithKeyRotation({
             return response;
         }
 
-        const shouldRotate = rotateCodes.has(status);
+        const skipKey = generationSkipped && quotaKinds.length > 0;
+        const shouldRotate = skipKey || rotateCodes.has(status);
         const shouldRetrySameKey = !shouldRotate && sameKeyRetryCodes.has(status);
 
-        if ((!shouldRotate && !shouldRetrySameKey) || attempt === maxRetries) {
+        if ((!shouldRotate && !shouldRetrySameKey) || (!skipKey && attempt >= maxRetries)) {
+            if (quotaKinds.length) onGeminiQuotaExhausted?.(quotaKinds, response);
             return response;
         }
 
@@ -882,16 +912,17 @@ export async function executeWithKeyRotation({
                 onRetryNotification({
                     type: 'same-key',
                     statusCode: status,
+                    ...(quotaKinds.length ? { quotaKinds } : {}),
                     attempt: attempt + 1,
                     maxRetries,
                 });
             }
         }
 
+        if (skipKey) continue;
+        attempt += 1;
         if (retryDelayMs > 0) {
             await sleep(retryDelayMs);
         }
     }
-
-    return lastResponse;
 }

@@ -4,11 +4,13 @@ import {
     ensureProfileSettings,
     executeWithKeyRotation,
     getKeyFingerprint,
+    getQuotaCountErrorCodes,
     getQuotaCycleKey,
     recordSuccessUsage,
     selectNextKey,
     syncUsageCycle,
 } from './core.js';
+import { GEMINI_LIMITS_HEADER, getGeminiMinuteLimits } from './gemini-quota.js';
 import { mountExtensionUI, renderPanel } from './ui.js';
 
 const MODULE_NAME = 'st_key_rotator';
@@ -23,8 +25,9 @@ let fetchPatched = false;
 let originalFetchRef = globalThis.fetch.bind(globalThis);
 let activeRetryToast = null;
 
-function formatStatusPrefix(statusCode) {
+function formatStatusPrefix(statusCode, quotaKinds) {
     if (statusCode === 503) return 'API 服务负载高';
+    if (quotaKinds?.length) return `Gemini ${quotaKinds.join('/')} 配额已达上限`;
     if (statusCode === 429) return '模型/密钥用量已达上限';
     return `API KEY 错误(${statusCode})`;
 }
@@ -202,6 +205,7 @@ export async function applySecretKey(targetKeyId, valueToApply) {
     if (inputEl && 'value' in inputEl) {
         inputEl.value = valueToApply;
     }
+    return vaultIdCache.get(cacheKey);
 }
 
 function readLocalSharedUsage(nowMs = Date.now()) {
@@ -411,37 +415,70 @@ function installFetchInterceptor() {
             });
         };
 
-        const rotate = () => executeWithKeyRotation({
-            originalFetch: transport,
-            input,
-            init: requestInit,
-            getProfileContext: () => ({
-                enabled: profile.enabled,
-                profile,
-                usageStore: root.usage,
-                secretKey: providerKeyId,
-                model,
-                save: saveSettings,
-            }),
-            applySecretKey,
-            reloadUsageStore: () => reloadSharedUsage(),
-            commitUsageIncrement: (apiKey, modelKey, ts) => commitSharedUsageIncrement(apiKey, modelKey, ts),
-            onAllQuotaExhausted: (model) => {
-                globalThis.toastr?.warning?.(
-                    `当前 Profile 下所有 API Key 对模型 "${model || 'default'}" 的今日 Quota 已用尽 (16:00 GMT+8 重置)。`,
-                    'ST Key Rotator',
-                );
-            },
-            onRetryNotification: ({ type, statusCode, attempt, maxRetries, keyRetryIndex, keyMax }) => {
-                const prefix = formatStatusPrefix(statusCode);
-                if (type === 'rotate') {
-                    showReplacingToast('warning', `${prefix}，正以另一个 API KEY重试(${keyRetryIndex}/${keyMax})`);
-                } else {
-                    showReplacingToast('info', `${prefix}，正在重试(${attempt}/${maxRetries})`);
+        const isGemini = providerKeyId === SOURCE_TO_SECRET_KEY.google
+            && Boolean(parsedBody?.chat_completion_source);
+        const { rpm, tpm } = getGeminiMinuteLimits(profile.parsedQuotaConfig, model);
+        const hasMinuteLimits = isGemini && profile.enabled && profile.keys.length > 0 && (rpm > 0 || tpm > 0);
+
+        const prepareGeminiRequest = (options, _key, vaultId) => {
+            if (!vaultId) throw new Error('SillyTavern 未返回所选 Gemini 密钥的 ID。');
+            const headers = new Headers(options.headers);
+            headers.set(GEMINI_LIMITS_HEADER, [rpm, tpm, ...getQuotaCountErrorCodes(profile)].join(','));
+            return { ...options, headers, body: JSON.stringify({ ...parsedBody, secret_id: vaultId }) };
+        };
+
+        const rotate = async () => {
+            if (hasMinuteLimits) {
+                if (parsedBody.reverse_proxy) throw new Error('Gemini 分钟限额需要直连 Gemini Developer API。');
+                const capability = await originalFetchRef('/api/backends/chat-completions/st-key-rotator-quota', {
+                    cache: 'no-store',
+                    signal: init?.signal,
+                });
+                if (capability.status !== 204) {
+                    throw new Error(`SillyTavern Gemini 限流接入未就绪 (HTTP ${capability.status})。`);
                 }
-            },
-            onStatusUpdate: refreshUI,
-        });
+            }
+
+            return executeWithKeyRotation({
+                originalFetch: transport,
+                input,
+                init: requestInit,
+                getProfileContext: () => ({
+                    enabled: profile.enabled,
+                    profile,
+                    usageStore: root.usage,
+                    secretKey: providerKeyId,
+                    model,
+                    save: saveSettings,
+                }),
+                applySecretKey,
+                prepareRequest: hasMinuteLimits ? prepareGeminiRequest : undefined,
+                reloadUsageStore: () => reloadSharedUsage(),
+                commitUsageIncrement: (apiKey, modelKey, ts) => commitSharedUsageIncrement(apiKey, modelKey, ts),
+                onAllQuotaExhausted: (model) => {
+                    globalThis.toastr?.warning?.(
+                        `当前 Profile 下所有 API Key 对模型 "${model || 'default'}" 的今日 Quota 已用尽 (16:00 GMT+8 重置)。`,
+                        'ST Key Rotator',
+                    );
+                },
+                onRetryNotification: ({ type, statusCode, quotaKinds, attempt, maxRetries, keyRetryIndex, keyMax }) => {
+                    const prefix = formatStatusPrefix(statusCode, quotaKinds);
+                    if (type === 'rotate') {
+                        showReplacingToast('warning', `${prefix}，正以另一个 API KEY重试(${keyRetryIndex}/${keyMax})`);
+                    } else {
+                        showReplacingToast('info', `${prefix}，正在重试(${attempt}/${maxRetries})`);
+                    }
+                },
+                onGeminiQuotaExhausted: (kinds, response) => {
+                    const retryAfter = response.headers.get('Retry-After');
+                    const wait = !kinds.includes('RPD') && /^\d+$/.test(retryAfter)
+                        ? `，请等待 ${retryAfter} 秒后重试`
+                        : '';
+                    showReplacingToast('warning', `${formatStatusPrefix(429, kinds)}${wait}`);
+                },
+                onStatusUpdate: refreshUI,
+            });
+        };
         if (providerKeyId && profile.enabled && profile.keys.length && navigator.locks) {
             return navigator.locks.request(`st-key-rotator:${providerKeyId}`, { signal: init?.signal }, rotate);
         }
