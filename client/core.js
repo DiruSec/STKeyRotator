@@ -727,7 +727,8 @@ export function getQuotaCountErrorCodes(profile) {
  * @param {Function} options.applySecretKey - async (secretKey, apiKey) => vault entry ID
  * @param {Function} [options.prepareRequest] - (init, apiKey, vaultId) => RequestInit
  * @param {Function} [options.onAllQuotaExhausted] - (model) => void
- * @param {Function} [options.onLocalQuotaBlocked] - ({ kind, quotaKinds, response }) => void
+ * @param {Function} [options.onAllGeminiQuotasExhausted] - ({ hasDailyQuota }) => void
+ * @param {Function} [options.onInputExceedsTpm] - () => void
  * @param {Function} [options.onStatusUpdate] - () => void
  * @param {Function} [options.sleep] - async (ms) => void
  * @param {Function} [options.now] - () => number
@@ -745,7 +746,8 @@ export async function executeWithKeyRotation({
     onAllQuotaExhausted,
     onRetryNotification,
     onGeminiQuotaExhausted,
-    onLocalQuotaBlocked,
+    onAllGeminiQuotasExhausted,
+    onInputExceedsTpm,
     onStatusUpdate,
     sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms)),
     now = () => Date.now(),
@@ -772,6 +774,8 @@ export async function executeWithKeyRotation({
     const retryDelayMs = typeof config.retry_delay_ms === 'number' ? config.retry_delay_ms : (profile.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
 
     const triedKeys = new Set();
+    const quotaLimitedKeys = new Map();
+    let activeUsageStore = usageStore;
     let lastResponse = null;
     let shouldRotateNext = false;
     let lastRotateStatusCode = null;
@@ -781,13 +785,24 @@ export async function executeWithKeyRotation({
     let currentKey = null;
     let attempt = 0;
 
+    function finishQuotaResponse() {
+        const checkedAt = now();
+        const limits = profile.keys.map(key =>
+            quotaLimitedKeys.get(key) ?? (isQuotaReached(activeUsageStore, config, key, model, checkedAt) ? ['RPD'] : []));
+        if (quotaLimitedKeys.size > 0 && limits.every(kinds => kinds.length > 0)) {
+            onAllGeminiQuotasExhausted?.({ hasDailyQuota: limits.some(kinds => kinds.includes('RPD')) });
+        } else if (!skipKey && quotaKinds.length) {
+            onGeminiQuotaExhausted?.(quotaKinds, lastResponse);
+        }
+        return lastResponse;
+    }
+
     for (;;) {
         if (init?.signal?.aborted) {
             throw new DOMException('Aborted', 'AbortError');
         }
 
         if (!currentKey || shouldRotateNext) {
-            let activeUsageStore = usageStore;
             if (typeof reloadUsageStore === 'function') {
                 const reloaded = await reloadUsageStore();
                 if (reloaded && typeof reloaded === 'object') {
@@ -826,8 +841,7 @@ export async function executeWithKeyRotation({
                         },
                     );
                 }
-                if (!skipKey && quotaKinds.length) onGeminiQuotaExhausted?.(quotaKinds, lastResponse);
-                return lastResponse;
+                return finishQuotaResponse();
             }
 
             currentKey = selection.key;
@@ -873,7 +887,7 @@ export async function executeWithKeyRotation({
 
         const skippedReason = response.headers.get(GENERATION_SKIPPED_HEADER);
         if (skippedReason === INPUT_EXCEEDS_TPM) {
-            onLocalQuotaBlocked?.({ kind: 'input', quotaKinds: ['TPM'], response });
+            onInputExceedsTpm?.();
             return response;
         }
         const generationSkipped = skippedReason !== null;
@@ -898,14 +912,14 @@ export async function executeWithKeyRotation({
             return response;
         }
 
+        if (quotaKinds.length) quotaLimitedKeys.set(currentKey, quotaKinds);
+        else quotaLimitedKeys.delete(currentKey);
         skipKey = generationSkipped && quotaKinds.length > 0;
-        if (skipKey) onLocalQuotaBlocked?.({ kind: 'window', quotaKinds, response });
         const shouldRotate = skipKey || rotateCodes.has(status);
         const shouldRetrySameKey = !shouldRotate && sameKeyRetryCodes.has(status);
 
         if ((!shouldRotate && !shouldRetrySameKey) || (!skipKey && attempt >= maxRetries)) {
-            if (quotaKinds.length) onGeminiQuotaExhausted?.(quotaKinds, response);
-            return response;
+            return finishQuotaResponse();
         }
 
         if (shouldRotate) {

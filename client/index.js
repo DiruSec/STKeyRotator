@@ -470,14 +470,14 @@ function installFetchInterceptor() {
                         showReplacingToast('info', `${prefix}，正在重试(${attempt}/${maxRetries})`);
                     }
                 },
-                onLocalQuotaBlocked: ({ kind, quotaKinds, response }) => {
-                    if (kind === 'input') {
-                        showReplacingToast('error', '本地拦截，单次输入超过模型 TPM 上限，已停止生成', 'localQuota');
-                        return;
-                    }
-                    const retryAfter = response.headers.get('Retry-After');
-                    const wait = /^\d+$/.test(retryAfter) ? `，该 Key 可在 ${retryAfter} 秒后重试` : '';
-                    showReplacingToast('warning', `本地限流，当前 Key 的 ${quotaKinds.join('/')} 窗口额度不足，已跳过${wait}`, 'localQuota');
+                onInputExceedsTpm: () => {
+                    showReplacingToast('error', '本地拦截，单次输入超过模型 TPM 上限，已停止生成', 'localQuota');
+                },
+                onAllGeminiQuotasExhausted: ({ hasDailyQuota }) => {
+                    const message = hasDailyQuota
+                        ? '所有 API Key 的 Quota 已用尽，其中包含每日额度限制'
+                        : '所有 API Key 的 60秒 Quota 已用尽，请 1 分钟后重试';
+                    showReplacingToast('warning', message);
                 },
                 onGeminiQuotaExhausted: (kinds, response) => {
                     const retryAfter = response.headers.get('Retry-After');

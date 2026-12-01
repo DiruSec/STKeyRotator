@@ -177,7 +177,6 @@ test('local minute denial rotates using the pinned vault entry and does not debi
         prepareRequest: (init, _key, vaultId) => ({ ...init, body: vaultId }),
         commitUsageIncrement: async key => { counted.push(key); },
         onRetryNotification: notification => { notifications.push(notification); },
-        onLocalQuotaBlocked: ({ kind, quotaKinds }) => { notifications.push({ kind, quotaKinds }); },
         originalFetch: async (_input, init) => {
             attempted.push(init.body);
             return init.body === 'vault:a'
@@ -190,7 +189,65 @@ test('local minute denial rotates using the pinned vault entry and does not debi
     assert.equal(await response.text(), 'ok');
     assert.deepEqual(attempted, ['vault:a', 'vault:b']);
     assert.deepEqual(counted, ['b']);
-    assert.deepEqual(notifications, [{ kind: 'window', quotaKinds: ['TPM'] }]);
+    assert.deepEqual(notifications, []);
+});
+
+
+test('Gemini aggregates only confirmed quota exhaustion across every Key', async () => {
+    const cases = [
+        { replies: ['local TPM', 'local RPM'], expected: ['all minute'], maxRetries: 0 },
+        { replies: ['remote RPM', 'local TPM'], expected: ['rotate RPM', 'all minute'] },
+        { replies: ['local TPM', 'remote RPD'], expected: ['all daily'] },
+        { replies: ['remote RPD', 'local RPM'], expected: ['rotate RPD', 'all daily'] },
+        { replies: ['remote RPD', 'remote RPD'], expected: ['rotate RPD', 'all daily'] },
+        { replies: ['local TPM', 'daily quota'], expected: ['all daily'] },
+        { replies: ['local RPM', 'unknown 429'], expected: [] },
+        { replies: ['local TPM', '403'], expected: [] },
+        { replies: ['remote TPM', 'untried'], expected: ['final TPM'], maxRetries: 0 },
+        { replies: ['remote RPM', 'ok'], expected: ['rotate RPM'] },
+    ];
+    for (const { replies, expected, maxRetries = 3 } of cases) {
+        const root = {};
+        const profile = ensureProfileSettings(root);
+        const nowMs = Date.UTC(2026, 11, 2, 6);
+        Object.assign(profile, { keys: ['a', 'b'], rotationMode: 'on-error-or-quota', maxRetries, retryDelayMs: 0 });
+        if (replies[1] === 'daily quota') {
+            profile.parsedQuotaConfig = parseQuotaConfig('{"keys":{"b":1}}').config;
+            root.usage = { cycleKey: '2026-12-01', counts: { b: { [MODEL]: 1 } } };
+        }
+        const notifications = [];
+        let activeKey;
+        await executeWithKeyRotation({
+            getProfileContext: () => ({
+                enabled: true, profile, usageStore: root.usage, secretKey: 'api_key_makersuite', model: MODEL,
+            }),
+            applySecretKey: async (_secret, key) => { activeKey = key; },
+            now: () => nowMs,
+            onRetryNotification: ({ quotaKinds }) => {
+                if (quotaKinds) notifications.push(`rotate ${quotaKinds.join('/')}`);
+            },
+            onGeminiQuotaExhausted: kinds => { notifications.push(`final ${kinds.join('/')}`); },
+            onAllGeminiQuotasExhausted: ({ hasDailyQuota }) => {
+                notifications.push(hasDailyQuota ? 'all daily' : 'all minute');
+            },
+            originalFetch: async () => {
+                const [source, kind] = replies[profile.keys.indexOf(activeKey)].split(' ');
+                switch (source) {
+                    case 'local':
+                        return Response.json({ error: { message: 'Local limit' } }, {
+                            status: 429,
+                            headers: { [GENERATION_SKIPPED_HEADER]: '1', [GEMINI_QUOTA_HEADER]: kind },
+                        });
+                    case 'remote': return Response.json(geminiError([kind]), { status: 429 });
+                    case 'unknown': return new Response('unknown limit', { status: 429 });
+                    case '403': return new Response('Forbidden', { status: 403 });
+                    case 'ok': return new Response('ok');
+                    default: assert.fail(`Unexpected request to ${activeKey} (${source})`);
+                }
+            },
+        });
+        assert.deepEqual(notifications, expected, replies.join(', '));
+    }
 });
 
 
@@ -219,10 +276,10 @@ test('one input over the model TPM limit stops rotation before generation even w
         applySecretKey: async (_secret, key) => { selected.push(key); },
         commitUsageIncrement: async key => { counted.push(key); },
         originalFetch: request,
-        onLocalQuotaBlocked: ({ kind, quotaKinds }) => { notifications.push({ kind, quotaKinds }); },
+        onInputExceedsTpm: () => { notifications.push('input'); },
     });
 
-    assert.deepEqual(notifications, [{ kind: 'input', quotaKinds: ['TPM'] }]);
+    assert.deepEqual(notifications, ['input']);
     assert.equal(response.status, 413);
     assert.equal(response.headers.get(GENERATION_SKIPPED_HEADER), INPUT_EXCEEDS_TPM);
     assert.equal(response.headers.get('Retry-After'), null);
