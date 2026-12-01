@@ -10,7 +10,7 @@ import {
     selectNextKey,
     syncUsageCycle,
 } from './core.js';
-import { GEMINI_LIMITS_HEADER, getGeminiMinuteLimits } from './gemini-quota.js';
+import { buildGeminiRequestHeaders, getGeminiMinuteLimits } from './gemini-quota.js';
 import { mountExtensionUI, renderPanel } from './ui.js';
 
 const MODULE_NAME = 'st_key_rotator';
@@ -423,8 +423,8 @@ function installFetchInterceptor() {
 
         const prepareGeminiRequest = (options, _key, vaultId) => {
             if (!vaultId) throw new Error('SillyTavern 未返回所选 Gemini 密钥的 ID。');
-            const headers = new Headers(options.headers);
-            headers.set(GEMINI_LIMITS_HEADER, [rpm, tpm, ...getQuotaCountErrorCodes(profile)].join(','));
+            const limits = [rpm, tpm, ...getQuotaCountErrorCodes(profile)].join(',');
+            const headers = buildGeminiRequestHeaders(options.headers, buildJsonHeaders(getContextSafe()), limits);
             return { ...options, headers, body: JSON.stringify({ ...parsedBody, secret_id: vaultId }) };
         };
 

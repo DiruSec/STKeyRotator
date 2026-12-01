@@ -6,8 +6,11 @@ import {
     GENERATION_SKIPPED_HEADER,
     GEMINI_QUOTA_HEADER,
     getGeminiMinuteLimits,
+    GEMINI_LIMITS_HEADER,
     INPUT_EXCEEDS_TPM,
-    readGeminiQuotaKinds,
+    buildGeminiRequestHeaders,
+    LOCAL_MINUTE_LIMIT,
+    readGeminiFailure,
 } from './client/gemini-quota.js';
 import { fetchGeminiWithQuota } from './server/gemini-quota.js';
 
@@ -83,14 +86,25 @@ minute_limits:
     assert.match(invalid.error, /minute_limits\.models/);
 });
 
+test('Gemini request headers survive the BackgroundGen merge with a single CSRF token', () => {
+    const tavernHeaders = { 'Content-Type': 'application/json', 'X-CSRF-Token': 'current-csrf-token' };
+    for (const requestHeaders of [tavernHeaders, new Headers(tavernHeaders), Object.entries(tavernHeaders)]) {
+        const headers = buildGeminiRequestHeaders(requestHeaders, tavernHeaders, '5,250000');
+        const relayHeaders = new Headers({ ...tavernHeaders, ...headers });
+        assert.equal(relayHeaders.get('X-CSRF-Token'), 'current-csrf-token');
+        assert.equal(relayHeaders.get('Content-Type'), 'application/json');
+        assert.equal(relayHeaders.get(GEMINI_LIMITS_HEADER), '5,250000');
+    }
+});
+
 test('Gemini classifies structured TPM, RPM and RPD independently and keeps the response readable', async () => {
     for (const kinds of [['TPM'], ['RPM'], ['RPD'], ['TPM', 'RPD']]) {
         const body = geminiError(kinds);
         const response = Response.json(body, { status: 500, headers: { 'X-ST-Upstream-Status': '429' } });
-        assert.deepEqual(await readGeminiQuotaKinds(response), kinds);
+        assert.deepEqual((await readGeminiFailure(response, 429)).quotaKinds, kinds);
         assert.deepEqual(await response.json(), body);
     }
-    assert.deepEqual(await readGeminiQuotaKinds(Response.json({ error: { status: 'RESOURCE_EXHAUSTED' } })), []);
+    assert.deepEqual((await readGeminiFailure(Response.json({ error: { status: 'RESOURCE_EXHAUSTED' } }), 429)).quotaKinds, []);
 });
 
 test('RPM admits a fresh request when the oldest attempt exits its own 60-second window', async () => {
@@ -136,7 +150,7 @@ test('Google RetryInfo cools down the minute bucket while RPD is reported separa
         const { request, calls, advance } = makeRequests(`upstream-${kind}`, '10,0', () =>
             Response.json(geminiError([kind], '2.5s'), { status: 429 }));
         const upstream = await request();
-        assert.deepEqual(await readGeminiQuotaKinds(upstream), [kind]);
+        assert.deepEqual((await readGeminiFailure(upstream, 429)).quotaKinds, [kind]);
         const next = await request();
         if (kind === 'RPD') {
             assert.equal(calls.length, 2);
@@ -157,8 +171,11 @@ test('a failed countTokens request returns a visible error and never generates',
     const response = await request();
     assert.equal(response.status, 400);
     assert.equal(response.headers.get(GENERATION_SKIPPED_HEADER), '1');
-    assert.match((await response.json()).error.message, /countTokens.*Model unavailable/);
+    const body = await response.json();
+    assert.match(body.error.message, /countTokens.*Model unavailable/);
     assert.equal(calls.length, 1);
+    const relayed = new Response(JSON.stringify(body), { status: response.status });
+    assert.equal((await readGeminiFailure(relayed, relayed.status)).generationSkipped, true);
 });
 
 test('local minute denial rotates using the pinned vault entry and does not debit daily usage', async () => {
@@ -234,9 +251,9 @@ test('Gemini aggregates only confirmed quota exhaustion across every Key', async
                 const [source, kind] = replies[profile.keys.indexOf(activeKey)].split(' ');
                 switch (source) {
                     case 'local':
-                        return Response.json({ error: { message: 'Local limit' } }, {
+                        return Response.json({ error: { message: 'Local limit', type: LOCAL_MINUTE_LIMIT, quotaKinds: [kind] } }, {
                             status: 429,
-                            headers: { [GENERATION_SKIPPED_HEADER]: '1', [GEMINI_QUOTA_HEADER]: kind },
+                            headers: { 'Content-Type': 'application/json' },
                         });
                     case 'remote': return Response.json(geminiError([kind]), { status: 429 });
                     case 'unknown': return new Response('unknown limit', { status: 429 });
@@ -275,15 +292,19 @@ test('one input over the model TPM limit stops rotation before generation even w
         }),
         applySecretKey: async (_secret, key) => { selected.push(key); },
         commitUsageIncrement: async key => { counted.push(key); },
-        originalFetch: request,
+        originalFetch: async () => {
+            const response = await request();
+            return new Response(response.body, { status: response.status });
+        },
         onInputExceedsTpm: () => { notifications.push('input'); },
     });
 
     assert.deepEqual(notifications, ['input']);
     assert.equal(response.status, 413);
-    assert.equal(response.headers.get(GENERATION_SKIPPED_HEADER), INPUT_EXCEEDS_TPM);
     assert.equal(response.headers.get('Retry-After'), null);
-    assert.match((await response.json()).error.message, /limit of 100.*101 tokens/);
+    const { error } = await response.json();
+    assert.equal(error.type, INPUT_EXCEEDS_TPM);
+    assert.match(error.message, /limit of 100.*101 tokens/);
     assert.deepEqual(selected, ['oversize-tpm-key']);
     assert.deepEqual(counted, []);
     assert.equal(calls.filter(({ url }) => url.pathname.endsWith(':streamGenerateContent')).length, 1);

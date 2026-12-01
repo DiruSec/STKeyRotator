@@ -3,6 +3,8 @@ export const GEMINI_LIMITS_HEADER = 'X-ST-Gemini-Minute-Limits';
 export const GENERATION_SKIPPED_HEADER = 'X-ST-Generation-Skipped';
 
 export const INPUT_EXCEEDS_TPM = 'input_exceeds_tpm';
+export const LOCAL_MINUTE_LIMIT = 'st_key_rotator_minute_limit';
+export const LOCAL_GENERATION_SKIPPED = 'st_key_rotator_generation_skipped';
 
 const QUOTA_KINDS = ['TPM', 'RPM', 'RPD'];
 
@@ -43,10 +45,36 @@ export async function readGeminiError(response) {
     return parseGeminiError(await response.clone().text());
 }
 
-export async function readGeminiQuotaKinds(response) {
-    const header = response.headers.get(GEMINI_QUOTA_HEADER);
-    if (header) return QUOTA_KINDS.filter(kind => header.split(',').includes(kind));
-    return classifyGeminiQuota(await readGeminiError(response));
+export function buildGeminiRequestHeaders(original, tavernHeaders, limits) {
+    const tavernNames = new Map(Object.keys(tavernHeaders).map(name => [name.toLowerCase(), name]));
+    const headers = new Headers(original);
+    headers.set(GEMINI_LIMITS_HEADER, limits);
+    // BackgroundGen merges these into SillyTavern's headers before constructing the fetch.
+    return Object.fromEntries(Array.from(headers, ([name, value]) => [tavernNames.get(name) ?? name, value]));
+}
+
+export async function readGeminiFailure(response, status) {
+    const error = await readGeminiError(response);
+    const localWindow = error?.type === LOCAL_MINUTE_LIMIT;
+    const skippedReason = response.headers.get(GENERATION_SKIPPED_HEADER);
+    const quotaHeader = response.headers.get(GEMINI_QUOTA_HEADER);
+    let quotaKinds = [];
+    if (status === 429) {
+        if (localWindow && Array.isArray(error.quotaKinds)) {
+            quotaKinds = QUOTA_KINDS.filter(kind => error.quotaKinds.includes(kind));
+        } else if (quotaHeader) {
+            const kinds = quotaHeader.split(',');
+            quotaKinds = QUOTA_KINDS.filter(kind => kinds.includes(kind));
+        } else {
+            quotaKinds = classifyGeminiQuota(error);
+        }
+    }
+    const inputTooLarge = skippedReason === INPUT_EXCEEDS_TPM || error?.type === INPUT_EXCEEDS_TPM;
+    return {
+        quotaKinds,
+        inputTooLarge,
+        generationSkipped: skippedReason !== null || localWindow || inputTooLarge || error?.type === LOCAL_GENERATION_SKIPPED,
+    };
 }
 
 export function getGeminiRetryAt(response, error, now) {

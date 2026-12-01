@@ -6,6 +6,8 @@ import {
     GENERATION_SKIPPED_HEADER,
     getGeminiRetryAt,
     INPUT_EXCEEDS_TPM,
+    LOCAL_GENERATION_SKIPPED,
+    LOCAL_MINUTE_LIMIT,
     parseGeminiError,
     readGeminiError,
 } from '../client/gemini-quota.js';
@@ -63,9 +65,9 @@ function blockedUntil(state, { rpm, tpm }, tokens) {
     return limits;
 }
 
-function replySkipped(response, status, message, reason = '1') {
-    response.set(GENERATION_SKIPPED_HEADER, reason);
-    response.status(status).json({ error: { message } });
+function replySkipped(response, status, message, type = LOCAL_GENERATION_SKIPPED, details = {}) {
+    response.set(GENERATION_SKIPPED_HEADER, type === INPUT_EXCEEDS_TPM ? type : '1');
+    response.status(status).json({ error: { message, type, ...details } });
 }
 
 function rejectWindow(response, limits, now) {
@@ -73,7 +75,8 @@ function rejectWindow(response, limits, now) {
     const retryAt = Math.max(...limits.values());
     response.set(GEMINI_QUOTA_HEADER, kinds.join(','));
     if (Number.isFinite(retryAt)) response.set('Retry-After', String(Math.ceil((retryAt - now) / 1000)));
-    replySkipped(response, 429, `Gemini ${kinds.join('/')} limit reached for this API key and model.`);
+    replySkipped(response, 429, `Gemini ${kinds.join('/')} limit reached for this API key and model.`,
+        LOCAL_MINUTE_LIMIT, { quotaKinds: kinds });
 }
 
 /**

@@ -1,6 +1,6 @@
 // Core pure logic for ST Key Rotator (Browser & Node.js compatible)
 
-import { countsTowardsQuota, GENERATION_SKIPPED_HEADER, INPUT_EXCEEDS_TPM, parseMinuteLimits, readGeminiQuotaKinds } from './gemini-quota.js';
+import { countsTowardsQuota, parseMinuteLimits, readGeminiFailure } from './gemini-quota.js';
 
 export const DEFAULT_ROTATE_STATUS_CODES = [429, 401, 403];
 export const DEFAULT_SAME_KEY_RETRY_STATUS_CODES = [500, 502, 503, 504];
@@ -881,16 +881,15 @@ export async function executeWithKeyRotation({
         lastResponse = response;
         const upstream = Number(response.headers.get('X-ST-Upstream-Status'));
         const status = Number.isInteger(upstream) && upstream >= 400 && upstream <= 599 ? upstream : response.status;
-        quotaKinds = status === 429 && secretKey === SOURCE_TO_SECRET_KEY.google
-            ? await readGeminiQuotaKinds(response)
-            : [];
-
-        const skippedReason = response.headers.get(GENERATION_SKIPPED_HEADER);
-        if (skippedReason === INPUT_EXCEEDS_TPM) {
+        const failure = status >= 400 && secretKey === SOURCE_TO_SECRET_KEY.google
+            ? await readGeminiFailure(response, status)
+            : null;
+        quotaKinds = failure?.quotaKinds ?? [];
+        if (failure?.inputTooLarge) {
             onInputExceedsTpm?.();
             return response;
         }
-        const generationSkipped = skippedReason !== null;
+        const generationSkipped = failure?.generationSkipped;
         const shouldCountUsage = !generationSkipped && countsTowardsQuota(status, countErrorCodes);
 
         if (shouldCountUsage) {
