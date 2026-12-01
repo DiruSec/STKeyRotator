@@ -23,7 +23,7 @@ const PLUGIN_BASE = '/api/plugins/st-key-rotator';
 let pluginAvailable = null; // null = unknown, true/false cached after check (re-checked on errors)
 let fetchPatched = false;
 let originalFetchRef = globalThis.fetch.bind(globalThis);
-let activeRetryToast = null;
+const activeToasts = { retry: null, localQuota: null };
 
 function formatStatusPrefix(statusCode, quotaKinds) {
     if (statusCode === 503) return 'API 服务负载高';
@@ -32,20 +32,21 @@ function formatStatusPrefix(statusCode, quotaKinds) {
     return `API KEY 错误(${statusCode})`;
 }
 
-function showReplacingToast(level, message) {
+function showReplacingToast(level, message, group = 'retry') {
     const t = globalThis.toastr;
     if (!t) return;
-    if (activeRetryToast) {
+    const previous = activeToasts[group];
+    if (previous) {
         try {
-            t.clear?.(activeRetryToast, { force: true });
+            t.clear?.(previous, { force: true });
         } catch {
-            activeRetryToast?.remove?.();
+            previous.remove?.();
         }
-        activeRetryToast = null;
+        activeToasts[group] = null;
     }
     const fn = t[level];
     if (typeof fn === 'function') {
-        activeRetryToast = fn.call(t, message, 'ST Key Rotator') || null;
+        activeToasts[group] = fn.call(t, message, 'ST Key Rotator') || null;
     }
 }
 
@@ -468,6 +469,15 @@ function installFetchInterceptor() {
                     } else {
                         showReplacingToast('info', `${prefix}，正在重试(${attempt}/${maxRetries})`);
                     }
+                },
+                onLocalQuotaBlocked: ({ kind, quotaKinds, response }) => {
+                    if (kind === 'input') {
+                        showReplacingToast('error', '本地拦截，单次输入超过模型 TPM 上限，已停止生成', 'localQuota');
+                        return;
+                    }
+                    const retryAfter = response.headers.get('Retry-After');
+                    const wait = /^\d+$/.test(retryAfter) ? `，该 Key 可在 ${retryAfter} 秒后重试` : '';
+                    showReplacingToast('warning', `本地限流，当前 Key 的 ${quotaKinds.join('/')} 窗口额度不足，已跳过${wait}`, 'localQuota');
                 },
                 onGeminiQuotaExhausted: (kinds, response) => {
                     const retryAfter = response.headers.get('Retry-After');

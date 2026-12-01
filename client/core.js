@@ -727,6 +727,7 @@ export function getQuotaCountErrorCodes(profile) {
  * @param {Function} options.applySecretKey - async (secretKey, apiKey) => vault entry ID
  * @param {Function} [options.prepareRequest] - (init, apiKey, vaultId) => RequestInit
  * @param {Function} [options.onAllQuotaExhausted] - (model) => void
+ * @param {Function} [options.onLocalQuotaBlocked] - ({ kind, quotaKinds, response }) => void
  * @param {Function} [options.onStatusUpdate] - () => void
  * @param {Function} [options.sleep] - async (ms) => void
  * @param {Function} [options.now] - () => number
@@ -744,6 +745,7 @@ export async function executeWithKeyRotation({
     onAllQuotaExhausted,
     onRetryNotification,
     onGeminiQuotaExhausted,
+    onLocalQuotaBlocked,
     onStatusUpdate,
     sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms)),
     now = () => Date.now(),
@@ -774,6 +776,7 @@ export async function executeWithKeyRotation({
     let shouldRotateNext = false;
     let lastRotateStatusCode = null;
     let quotaKinds = [];
+    let skipKey = false;
     let rotateRetryCount = 0;
     let currentKey = null;
     let attempt = 0;
@@ -823,14 +826,14 @@ export async function executeWithKeyRotation({
                         },
                     );
                 }
-                if (quotaKinds.length) onGeminiQuotaExhausted?.(quotaKinds, lastResponse);
+                if (!skipKey && quotaKinds.length) onGeminiQuotaExhausted?.(quotaKinds, lastResponse);
                 return lastResponse;
             }
 
             currentKey = selection.key;
             profile.currentKeyIndex = selection.index;
 
-            if (shouldRotateNext && typeof onRetryNotification === 'function') {
+            if (shouldRotateNext && !skipKey && typeof onRetryNotification === 'function') {
                 rotateRetryCount += 1;
                 onRetryNotification({
                     type: 'rotate',
@@ -869,7 +872,10 @@ export async function executeWithKeyRotation({
             : [];
 
         const skippedReason = response.headers.get(GENERATION_SKIPPED_HEADER);
-        if (skippedReason === INPUT_EXCEEDS_TPM) return response;
+        if (skippedReason === INPUT_EXCEEDS_TPM) {
+            onLocalQuotaBlocked?.({ kind: 'input', quotaKinds: ['TPM'], response });
+            return response;
+        }
         const generationSkipped = skippedReason !== null;
         const shouldCountUsage = !generationSkipped && countsTowardsQuota(status, countErrorCodes);
 
@@ -892,7 +898,8 @@ export async function executeWithKeyRotation({
             return response;
         }
 
-        const skipKey = generationSkipped && quotaKinds.length > 0;
+        skipKey = generationSkipped && quotaKinds.length > 0;
+        if (skipKey) onLocalQuotaBlocked?.({ kind: 'window', quotaKinds, response });
         const shouldRotate = skipKey || rotateCodes.has(status);
         const shouldRetrySameKey = !shouldRotate && sameKeyRetryCodes.has(status);
 

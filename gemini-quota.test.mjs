@@ -177,6 +177,7 @@ test('local minute denial rotates using the pinned vault entry and does not debi
         prepareRequest: (init, _key, vaultId) => ({ ...init, body: vaultId }),
         commitUsageIncrement: async key => { counted.push(key); },
         onRetryNotification: notification => { notifications.push(notification); },
+        onLocalQuotaBlocked: ({ kind, quotaKinds }) => { notifications.push({ kind, quotaKinds }); },
         originalFetch: async (_input, init) => {
             attempted.push(init.body);
             return init.body === 'vault:a'
@@ -189,7 +190,7 @@ test('local minute denial rotates using the pinned vault entry and does not debi
     assert.equal(await response.text(), 'ok');
     assert.deepEqual(attempted, ['vault:a', 'vault:b']);
     assert.deepEqual(counted, ['b']);
-    assert.deepEqual(notifications[0].quotaKinds, ['TPM']);
+    assert.deepEqual(notifications, [{ kind: 'window', quotaKinds: ['TPM'] }]);
 });
 
 
@@ -210,6 +211,7 @@ test('one input over the model TPM limit stops rotation before generation even w
     });
     const selected = [];
     const counted = [];
+    const notifications = [];
     const response = await executeWithKeyRotation({
         getProfileContext: () => ({
             enabled: true, profile, usageStore: root.usage, secretKey: 'api_key_makersuite', model: MODEL,
@@ -217,8 +219,10 @@ test('one input over the model TPM limit stops rotation before generation even w
         applySecretKey: async (_secret, key) => { selected.push(key); },
         commitUsageIncrement: async key => { counted.push(key); },
         originalFetch: request,
+        onLocalQuotaBlocked: ({ kind, quotaKinds }) => { notifications.push({ kind, quotaKinds }); },
     });
 
+    assert.deepEqual(notifications, [{ kind: 'input', quotaKinds: ['TPM'] }]);
     assert.equal(response.status, 413);
     assert.equal(response.headers.get(GENERATION_SKIPPED_HEADER), INPUT_EXCEEDS_TPM);
     assert.equal(response.headers.get('Retry-After'), null);
