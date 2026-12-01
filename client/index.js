@@ -3,6 +3,7 @@ import {
     SOURCE_TO_SECRET_KEY,
     ensureProfileSettings,
     executeWithKeyRotation,
+    getGeminiMinuteLimits,
     getKeyFingerprint,
     getQuotaCountErrorCodes,
     getQuotaCycleKey,
@@ -10,7 +11,7 @@ import {
     selectNextKey,
     syncUsageCycle,
 } from './core.js';
-import { buildGeminiRequestHeaders, getGeminiMinuteLimits } from './gemini-quota.js';
+import { buildGeminiRequestHeaders } from './gemini-quota.js';
 import { mountExtensionUI, renderPanel } from './ui.js';
 
 const MODULE_NAME = 'st_key_rotator';
@@ -418,13 +419,14 @@ function installFetchInterceptor() {
 
         const isGemini = providerKeyId === SOURCE_TO_SECRET_KEY.google
             && Boolean(parsedBody?.chat_completion_source);
-        const { rpm, tpm } = getGeminiMinuteLimits(profile.parsedQuotaConfig, model);
+        const { bucket, rpm, tpm } = getGeminiMinuteLimits(profile.parsedQuotaConfig, model);
         const hasMinuteLimits = isGemini && profile.enabled && profile.keys.length > 0 && (rpm > 0 || tpm > 0);
 
         const prepareGeminiRequest = (options, _key, vaultId) => {
             if (!vaultId) throw new Error('SillyTavern 未返回所选 Gemini 密钥的 ID。');
             const limits = [rpm, tpm, ...getQuotaCountErrorCodes(profile)].join(',');
-            const headers = buildGeminiRequestHeaders(options.headers, buildJsonHeaders(getContextSafe()), limits);
+            const quotaHeader = `${limits};${encodeURIComponent(bucket)}`;
+            const headers = buildGeminiRequestHeaders(options.headers, buildJsonHeaders(getContextSafe()), quotaHeader);
             return { ...options, headers, body: JSON.stringify({ ...parsedBody, secret_id: vaultId }) };
         };
 

@@ -95,7 +95,7 @@ keys:
 
 在 SillyTavern 1.19 的源码或部署覆盖文件中应用 [Gemini 接入补丁](patches/sillytavern-1.19-gemini-quota.patch)，确认扩展的服务端副本位于 SillyTavern 根目录下的 `plugins/STKeyRotator`，再重启 SillyTavern。Docker 部署应将补丁应用到容器使用的 `src/endpoints/backends/chat-completions.js` 覆盖文件。启用分钟限额后，客户端在生成前检查接入是否可用。
 
-在对应 Connection Profile 的 Quota 编辑器里加入以下配置。RPM 和 TPM 均按模型配置。同一模型的所有 Key 使用相同上限，各自维护 60 秒滑动用量。未配置的字段继承 `minute_limits.default`，设为 `0` 可关闭该项。示例里的 RPM 请按 Google AI Studio 中该项目和模型的额度填写。
+在对应 Connection Profile 的 Quota 编辑器里加入以下配置。RPM 和 TPM 的上限及 60 秒用量使用与每日配额相同的 `merge_models` 分组。合并模型在 `minute_limits.models` 下填写组名。同组所有 Key 使用相同上限，各 Key 独立记录用量。未配置的字段继承 `minute_limits.default`，设为 `0` 可关闭该项。示例里的 RPM 请按 Google AI Studio 中该项目和模型的额度填写。
 
 ```yaml
 minute_limits:
@@ -106,9 +106,16 @@ minute_limits:
     gemini-4-hydrogen:
       rpm: 5
       tpm: 250000
+    3.8-flash:
+      rpm: 5
+      tpm: 250000
+merge_models:
+  3.8-flash:
+    - gemini-3.8-flash
+    - gemini-3.7-flash
 ```
 
-同一 Key 和模型在各 Profile 中共用已记录的用量，建议使用相同限额。Google 按项目计配额，同一项目的多个 Key 共享 Google 的实际额度。窗口只包含经过此接入且启用了分钟限额的请求，TPM 只计启用了 TPM 时取得的输入 token。仅配置 RPM 时不会调用 `countTokens`。
+同一 Key 和模型或组在各 Profile 中共用已记录的用量，建议使用相同限额。Google 按项目计配额，同一项目的多个 Key 共享 Google 的实际额度。窗口只包含经过此接入且启用了分钟限额的请求，TPM 只计启用了 TPM 时取得的输入 token。仅配置 RPM 时不会调用 `countTokens`。
 
 滑动用量按收到 Gemini 响应头的时点入账。流式请求在流开始时计入，无需等待流结束。只有 HTTP 2xx 或「记入 Quota」中配置的状态码（YAML 的 `count_error_status_codes`）计入 RPM 和 TPM。并发中的请求先临时预留配额，响应返回后释放预留。
 

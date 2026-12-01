@@ -1,6 +1,7 @@
 import {
     ensureProfileSettings,
     getEffectiveQuota,
+    getGeminiMinuteLimits,
     getNextResetTimestamp,
     getQuotaCycleKey,
     getUsageCount,
@@ -12,7 +13,6 @@ import {
     summarizeConfiguredModelsQuota,
     syncUsageCycle,
 } from './core.js';
-import { getGeminiMinuteLimits } from './gemini-quota.js';
 
 const PANEL_ID = 'st-key-rotator-drawer';
 const revealedKeys = new Set();
@@ -198,12 +198,12 @@ export function renderPanel(deps) {
     keysSec.appendChild(addRow);
 
     if (source === 'makersuite' || source === 'google') {
-        const { rpm, tpm } = getGeminiMinuteLimits(config, model);
+        const { bucket, rpm, tpm } = getGeminiMinuteLimits(config, model);
         if (rpm || tpm) {
             const limits = [rpm ? `${rpm} RPM` : '', tpm ? `${tpm} TPM` : ''].filter(Boolean).join(' · ');
             const minuteHint = document.createElement('div');
             minuteHint.className = 'st-kr-hint';
-            minuteHint.textContent = `每把 Key 的 60 秒上限（${model || '当前模型'}） ${limits}`;
+            minuteHint.textContent = `每把 Key 的 60 秒上限（${model ? bucket : '当前模型'}） ${limits}`;
             keysSec.appendChild(minuteHint);
         }
     }

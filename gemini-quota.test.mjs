@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { ensureProfileSettings, executeWithKeyRotation, parseQuotaConfig } from './client/core.js';
+import { ensureProfileSettings, executeWithKeyRotation, getGeminiMinuteLimits, parseQuotaConfig } from './client/core.js';
 import {
     GENERATION_SKIPPED_HEADER,
     GEMINI_QUOTA_HEADER,
-    getGeminiMinuteLimits,
     GEMINI_LIMITS_HEADER,
     INPUT_EXCEEDS_TPM,
     buildGeminiRequestHeaders,
@@ -77,23 +76,69 @@ minute_limits:
       rpm: 0
 `);
     assert.equal(parsed.ok, true);
-    assert.deepEqual(getGeminiMinuteLimits(parsed.config, MODEL), { rpm: 3, tpm: 250000 });
-    assert.deepEqual(getGeminiMinuteLimits(parsed.config, 'gemini-other'), { rpm: 0, tpm: 0 });
-    assert.deepEqual(getGeminiMinuteLimits(parsed.config, 'gemini-unlisted'), { rpm: 10, tpm: 0 });
+    assert.deepEqual(getGeminiMinuteLimits(parsed.config, MODEL), { bucket: MODEL, rpm: 3, tpm: 250000 });
+    assert.deepEqual(getGeminiMinuteLimits(parsed.config, 'gemini-other'), { bucket: 'gemini-other', rpm: 0, tpm: 0 });
+    assert.deepEqual(getGeminiMinuteLimits(parsed.config, 'gemini-unlisted'), { bucket: 'gemini-unlisted', rpm: 10, tpm: 0 });
     assert.equal(parseQuotaConfig('{"minute_limits":{"default":{"tpm":-1}}}').ok, false);
     const invalid = parseQuotaConfig('{"minute_limits":{"keys":{"k1":{"default":{"rpm":5}}}}}');
     assert.equal(invalid.ok, false);
     assert.match(invalid.error, /minute_limits\.models/);
 });
 
+test('merged models resolve RPM and TPM limits from a single group', () => {
+    const { config } = parseQuotaConfig(`
+minute_limits:
+  models:
+    3.8-flash:
+      rpm: 5
+      tpm: 250000
+    gemini-3.7-flash:
+      rpm: 99
+merge_models:
+  3.8-flash:
+    - gemini-3.8-flash
+    - gemini-3.7-flash
+`);
+    const shared = { bucket: '3.8-flash', rpm: 5, tpm: 250000 };
+    assert.deepEqual(getGeminiMinuteLimits(config, 'gemini-3.8-flash'), shared);
+    assert.deepEqual(getGeminiMinuteLimits(config, 'gemini-3.7-flash'), shared);
+});
+
+test('merged models debit the same RPM and TPM windows per Key', async () => {
+    const upstream = ({ url }) => url.pathname.endsWith(':countTokens')
+        ? Response.json({ totalTokens: 60 })
+        : new Response('ok');
+    for (const [kind, limits] of [['RPM', '1,0'], ['TPM', '0,100']]) {
+        const model = 'gemini-3.7-flash';
+        const group = `${limits};3.8-flash`;
+        const key = `merged-${kind}`;
+        const firstModel = makeRequests(key, group, upstream, { model: 'gemini-3.8-flash' });
+        const secondModel = makeRequests(key, group, upstream, { model });
+        const secondKey = makeRequests(`${key}-other`, group, upstream, { model });
+
+        assert.equal((await firstModel.request()).status, 200);
+        const denied = await secondModel.request();
+        assert.equal(denied.status, 429);
+        assert.equal(denied.headers.get(GEMINI_QUOTA_HEADER), kind);
+        assert.equal((await secondKey.request()).status, 200);
+        if (kind === 'TPM') {
+            const [count] = secondModel.calls;
+            assert.match(count.url.pathname, /gemini-3\.7-flash:countTokens$/);
+            assert.equal(JSON.parse(count.options.body).generateContentRequest.model, `models/${model}`);
+        }
+        secondModel.advance(60_000);
+        assert.equal((await secondModel.request()).status, 200);
+    }
+});
+
 test('Gemini request headers survive the BackgroundGen merge with a single CSRF token', () => {
     const tavernHeaders = { 'Content-Type': 'application/json', 'X-CSRF-Token': 'current-csrf-token' };
     for (const requestHeaders of [tavernHeaders, new Headers(tavernHeaders), Object.entries(tavernHeaders)]) {
-        const headers = buildGeminiRequestHeaders(requestHeaders, tavernHeaders, '5,250000');
+        const headers = buildGeminiRequestHeaders(requestHeaders, tavernHeaders, '5,250000;3.8-flash');
         const relayHeaders = new Headers({ ...tavernHeaders, ...headers });
         assert.equal(relayHeaders.get('X-CSRF-Token'), 'current-csrf-token');
         assert.equal(relayHeaders.get('Content-Type'), 'application/json');
-        assert.equal(relayHeaders.get(GEMINI_LIMITS_HEADER), '5,250000');
+        assert.equal(relayHeaders.get(GEMINI_LIMITS_HEADER), '5,250000;3.8-flash');
     }
 });
 

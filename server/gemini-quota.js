@@ -27,7 +27,7 @@ function removeExpired(state, now) {
     }
 }
 
-function getState(apiKey, model, now) {
+function getState(apiKey, bucket, now) {
     if (now >= nextSweep) {
         for (const [id, state] of windows) {
             removeExpired(state, now);
@@ -36,7 +36,7 @@ function getState(apiKey, model, now) {
         nextSweep = now + WINDOW_MS;
     }
     const hash = createHash('sha256').update(apiKey).digest('hex');
-    const id = `${hash}:${model}`;
+    const id = `${hash}:${bucket}`;
     if (!windows.has(id)) windows.set(id, { responses: [], pendingRequests: 0, pendingTokens: 0, cooldowns: new Map() });
     const state = windows.get(id);
     removeExpired(state, now);
@@ -92,11 +92,13 @@ export async function fetchGeminiWithQuota({
     });
     if (limitsHeader === undefined) return generate();
 
-    if (!/^\d+,\d+(?:,[1-5]\d{2})*$/.test(limitsHeader)) {
+    const limitParts = /^(\d+,\d+(?:,[1-5]\d{2})*)(?:;([^;]+))?$/.exec(limitsHeader);
+    if (!limitParts) {
         replySkipped(response, 400, 'Invalid Gemini minute limits.');
         return;
     }
-    const [rpm, tpm, ...countErrorCodes] = limitsHeader.split(',').map(Number);
+    const [, limits, bucket = encodeURIComponent(model)] = limitParts;
+    const [rpm, tpm, ...countErrorCodes] = limits.split(',').map(Number);
     if (![rpm, tpm].every(Number.isSafeInteger) || new URL(url).origin !== 'https://generativelanguage.googleapis.com') {
         replySkipped(response, 400, 'Gemini minute limits require the direct Gemini Developer API and integer limits.');
         return;
@@ -135,7 +137,7 @@ export async function fetchGeminiWithQuota({
 
     signal?.throwIfAborted();
     const sentAt = now();
-    const state = getState(apiKey, model, sentAt);
+    const state = getState(apiKey, bucket, sentAt);
     const blocked = blockedUntil(state, { rpm, tpm }, tokens);
     if (blocked.size) {
         rejectWindow(response, blocked, sentAt);
@@ -163,7 +165,7 @@ export async function fetchGeminiWithQuota({
         const retryAt = getGeminiRetryAt(upstream, error, receivedAt);
         if (retryAt > receivedAt) {
             response.set('Retry-After', String(Math.ceil((retryAt - receivedAt) / 1000)));
-            const current = getState(apiKey, model, now());
+            const current = getState(apiKey, bucket, now());
             for (const kind of kinds) {
                 if (kind !== 'RPD') current.cooldowns.set(kind, Math.max(retryAt, current.cooldowns.get(kind) ?? 0));
             }

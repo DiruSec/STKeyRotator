@@ -118,12 +118,3 @@ export function parseMinuteLimits(raw) {
         }
     });
 }
-
-export function getGeminiMinuteLimits(config, model) {
-    const limits = config?.minute_limits;
-    const modelLimits = Object.hasOwn(limits?.models ?? {}, model) ? limits.models[model] : undefined;
-    return {
-        rpm: modelLimits?.rpm ?? limits?.default?.rpm ?? 0,
-        tpm: modelLimits?.tpm ?? limits?.default?.tpm ?? 0,
-    };
-}

@@ -346,6 +346,17 @@ export function resolveUsageModelKey(config, model) {
     return raw;
 }
 
+export function getGeminiMinuteLimits(config, model) {
+    const bucket = resolveUsageModelKey(config, model);
+    const limits = config?.minute_limits;
+    const modelLimits = Object.hasOwn(limits?.models ?? {}, bucket) ? limits.models[bucket] : undefined;
+    return {
+        bucket,
+        rpm: modelLimits?.rpm ?? limits?.default?.rpm ?? 0,
+        tpm: modelLimits?.tpm ?? limits?.default?.tpm ?? 0,
+    };
+}
+
 /**
  * Resolves the effective daily quota for a given (apiKey, model).
  * Priority:
